@@ -75,8 +75,8 @@ a minute of time behind it before it shows a rate per hour; until then the meter
 
 1. On Hailstone's login screen, click **Add-ons**, paste `https://github.com/projecthailstone/hailstone-dpsmeter`,
    press Look, then Install. The card lists what it asks to do, and it gets no more than that. (To install by hand,
-   copy the `dpsmeter` folder into the `scripts` folder of your Hailstone folder, so that you have
-   `scripts/dpsmeter/init.lua`.)
+   copy the `dpsmeter` folder into the `scripts/lua` folder of your Hailstone folder, so that you have
+   `scripts/lua/dpsmeter/init.lua`. Hailstone 0.7.4 and older use `scripts/dpsmeter/init.lua`.)
 2. In the game, type `/lua run dpsmeter`. To start it at every login, tick Autorun in the Lua Scripts window, or add
    it to `hailstone.ini`: `scripts.autoload = dpsmeter`.
 3. Hide or show the meter with `/dps`, or from the EQ menu: **Plugins > DPS Meter**.
