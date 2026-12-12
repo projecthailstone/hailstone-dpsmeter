@@ -1,22 +1,32 @@
--- DPS Meter's windows for the Modern pack. The script (../../init.lua) reads the combat lines and keeps the fights;
--- these show them through the script's functions (eq.Plugin("dpsmeter"): state, list, fight, abilities, set, command).
---   The meter (opens with the script; /dps, or the EQ menu's Plugins > DPS Meter): the group's damage per second,
---           a graph of the last 40 seconds, and a bar per player. Fight / Session switches between the fight now
---           (or the last one) and every fight kept. Its height follows the bars it shows (up to the Options' number).
---           Its list button opens the details; a click on a bar opens them on that player.
---           Under the bars: platinum (looted, and sold by NMSloot) and AA gained per hour since the script started (Options can hide it).
---   The details (/dps details): the fights down the left, newest first, with the session at the top. For the chosen
---           one: totals, a graph of damage per second (the group's and the top five's; for the session, a bar per
---           fight), and three tables: damage done (a player's abilities beside it), damage taken, and the mobs.
---           Its gear opens the options.
+-- Modern meter and details. The script owns the capture, history, rates and report data.
+-- A positive id selects one fight. Login (-1) and History (0) are views over retained fights.
 local hud = dofile("lib/hud.lua")
 local T = hud.T
 local C = T.color
 local DETAILS_KEY = "DpsMeterDetailsWnd"
 
-local P                    -- the script's functions (nil while it is not running)
-local st = {}              -- its state, read each frame
+local P, visible, state
+local nextRead = 0
+local function command(action, id)
+  nextRead = 0
+  return P.command(action, id)
+end
+local function change(key, value)
+  nextRead = 0
+  return P.set(key, value)
+end
+local st = {}              -- refreshed while visible
 local DOT = "  \xC2\xB7  "
+
+local LIVE = { 0.40, 0.88, 0.55, 1 }
+local SCOPE = { group = "Group", raid = "Raid", everyone = "Everyone", mixed = "Mixed", unknown = "Legacy" }
+local function capturing()
+  if st.settings.who == "raid" and st.scope == "group" then return "Group (raid unavailable)" end
+  return SCOPE[st.scope] or SCOPE[st.settings.who] or "Group"
+end
+local function scope(f)
+  return SCOPE[f.scope] or (f.id <= 0 and "All scopes" or "Legacy")
+end
 
 -- ---------------------------------------------------------------- formats and colours
 
@@ -32,6 +42,11 @@ local function clock(sec)
   sec = math.floor((tonumber(sec) or 0) + 0.5)
   if sec >= 3600 then return string.format("%d:%02d:%02d", sec // 3600, (sec % 3600) // 60, sec % 60) end
   return string.format("%d:%02d", sec // 60, sec % 60)
+end
+
+local function dps(v)
+  if v and v > 0 and v < 100 then return string.format("%.1f", v) end
+  return fmt(v)
 end
 
 local function pct(v) return string.format("%.0f%%", tonumber(v) or 0) end
@@ -142,20 +157,9 @@ local function listIcon(cx, cy, size, c)
   end
 end
 
-local function gearIcon(cx, cy, size, c)
-  local r = size * 0.22
-  for k = 0, 7 do
-    local ang = k * math.pi / 4
-    local dx, dy = math.cos(ang), math.sin(ang)
-    ui.DrawLine(cx + dx * r, cy + dy * r, cx + dx * (r + size * 0.14), cy + dy * (r + size * 0.14), c[1], c[2], c[3], 1,
-      size * 0.12)
-  end
-  ui.DrawCircle(cx, cy, r, c[1], c[2], c[3], 1, size * 0.10)
-end
-
 -- A soft pulsing dot: live (green) or idle (faint).
 local function liveDot(cx, cy, s, live)
-  local c = live and { 0.36, 0.86, 0.50, 1 } or C.faint
+  local c = live and LIVE or C.faint
   if live then
     local glow = 0.25 + 0.20 * math.sin(ui.GetTime() * 4)
     ui.DrawCircleFilled(cx, cy, 7 * s, c[1], c[2], c[3], glow)
@@ -176,7 +180,7 @@ local function sparkline(x0, y0, x1, y1, values, s, slots)
   local cw = (x1 - x0 - pad * 2) / slots
   local a = C.accent
   local start = x1 - pad - n * cw
-  local pts = {}
+  local prevX, prevY
   for i, v in ipairs(values) do
     local bx = start + (i - 1) * cw
     local by = y1 - pad - (v / top) * h
@@ -186,20 +190,24 @@ local function sparkline(x0, y0, x1, y1, values, s, slots)
     -- three-second average, for the line
     local sum, k = 0, 0
     for j = math.max(1, i - 2), i do sum, k = sum + values[j], k + 1 end
-    pts[i] = { bx + cw / 2, y1 - pad - (sum / k / top) * h }
-  end
-  for i = 2, #pts do
-    ui.DrawLine(pts[i - 1][1], pts[i - 1][2], pts[i][1], pts[i][2], a[1], a[2], a[3], 0.95, 1.5 * s)
+    local cx, cy = bx + cw / 2, y1 - pad - (sum / k / top) * h
+    if prevX then ui.DrawLine(prevX, prevY, cx, cy, a[1], a[2], a[3], 0.95, 1.5 * s) end
+    prevX, prevY = cx, cy
   end
 end
 
 -- ---------------------------------------------------------------- the details' selection (shared with the meter)
 
 local sel = { fight = nil, actor = nil, tab = "done", page = "fight" }
-local cache = { list = {}, fight = nil, abilities = {}, rev = -1, fightKey = nil, abKey = nil, at = -1 }
+local cache
+local function reset()
+  cache = { list = {}, rev = -1, at = -1, abilities = {}, diagnostics = {}, diagnosticAt = -1 }
+  sel.fight, sel.actor, sel.tab, sel.page = nil, nil, "done", "fight"
+  nextRead = 0
+end
 
 local function openDetails(fightId, actor)
-  if not st.details_open then P.command("details") end
+  if not st.details_open and not command("details") then return end
   sel.page = "fight"
   if fightId then sel.fight = fightId end
   if actor then sel.actor = actor sel.tab = "done" end
@@ -233,7 +241,38 @@ local function compactSize(s)
   return 300, shownH
 end
 
-local VIEWS = { { "fight", "Fight", "The fight now, or the last one" }, { "session", "Session", "Every fight kept, added up" } }
+local VIEWS = {
+  { "fight", "Fight", "The current or most recent fight" },
+  { "login", "Login", "Retained fights from this login" },
+  { "session", "History", "All fights kept across logins" },
+}
+
+-- Show the denominator for each DPS figure. Rates for one swing use a minimum of one second.
+local function damageTip(r, f)
+  local lines = {
+    r.name .. (className(r.class) and ("  " .. className(r.class)) or "") .. DOT .. T.Thousands(r.damage) .. " damage",
+    string.format("%.2f DPS over %.2f s of fighting", r.dps, f.duration),
+  }
+  if f.id <= 0 and (r.participation_dps or 0) > 0 then
+    lines[#lines + 1] = string.format("%.2f DPS over %.2f s in fights with damage", r.participation_dps,
+      r.damage / r.participation_dps)
+  end
+  if (r.active_dps or 0) > 0 then
+    lines[#lines + 1] = string.format("%.2f DPS over %.2f s from first to last hit per fight", r.active_dps,
+      r.damage / r.active_dps)
+  end
+  local accuracy = r.accuracy and string.format(" (%.1f%%)", r.accuracy) or ""
+  lines[#lines + 1] = string.format("Melee   %d hits, %d misses%s", r.melee_hits or 0, r.misses or 0, accuracy)
+  lines[#lines + 1] = string.format("Direct   %d hits     DoT   %d ticks     Shield   %d hits",
+    r.spell_hits or 0, r.dot_ticks or 0, r.shield_hits or 0)
+  lines[#lines + 1] = string.format("%d melee crits, %d spell crits, %d resists",
+    r.melee_crits or 0, r.spell_crits or 0, r.resists or 0)
+  local oldCrits = (r.crits or 0) - (r.melee_crits or 0) - (r.spell_crits or 0)
+  if oldCrits > 0 then lines[#lines + 1] = oldCrits .. " legacy critical notices without a type" end
+  lines[#lines + 1] = "Biggest hit   " .. T.Thousands(r.max) .. (r.max_ability and (" (" .. r.max_ability .. ")") or "")
+  if (r.pet or 0) > 0 then lines[#lines + 1] = "Pet damage   " .. T.Thousands(r.pet) end
+  return table.concat(lines, "\n")
+end
 
 local function meterRow(i, r, x0, y0, x1, y1, s, top, fightId)
   local hit = T.Hit("##dpsrow" .. i, x0, y0, x1, y1)
@@ -241,22 +280,20 @@ local function meterRow(i, r, x0, y0, x1, y1, s, top, fightId)
   local col = classColor(r.class)
   local rad = 4 * s
   ui.DrawRectFilled(x0, y0, x1, y1, C.inset[1], C.inset[2], C.inset[3], C.inset[4] * 0.8, rad)
-  fillBar(x0, y0, x0 + (x1 - x0) * math.max(0.012, r.value / top), y1, col, s, hovered and 1 or 0.9)
+  if r.value > 0 then
+    fillBar(x0, y0, x0 + (x1 - x0) * math.max(0.012, r.value / top), y1, col, s, hovered and 1 or 0.9)
+  end
   if r.name == st.me then ui.DrawRect(x0, y0, x1, y1, C.accent[1], C.accent[2], C.accent[3], 0.55, rad, 1.2 * s) end
   if hovered then ui.DrawRect(x0, y0, x1, y1, C.ink[1], C.ink[2], C.ink[3], 0.35, rad, 1) end
   local _, th = T.TextSize("Ag", T.font.small)
   local ty = y0 + (y1 - y0 - th) / 2
-  local right = fmt(r.dps) .. "  " .. fmt(r.value) .. "  " .. pct(r.pct)
+  local right = r.label or (dps(r.dps) .. "  " .. fmt(r.value) .. "  " .. pct(r.pct))
+  r.label = right
   local rw = T.TextSize(right, T.font.small)
   T.Text(x0 + 6 * s, ty, tostring(i), C.barText, T.font.tiny, nil, 0.7, C.barShadow)
   T.Text(x0 + 18 * s, ty, T.Fit(r.name, x1 - x0 - rw - 32 * s, T.font.small), C.barText, T.font.small, nil, 1, C.barShadow)
   T.Text(x1 - 6 * s, ty, right, C.barText, T.font.small, "right", 1, C.barShadow)
-  if hovered then
-    ui.SetTooltip(string.format("%s%s\n%s damage (%s)  %s dps\n%d hits%s  %d crits  biggest %s%s\nClick for the details",
-      r.name, className(r.class) and ("  " .. className(r.class)) or "", T.Thousands(r.value), pct(r.pct), fmt(r.dps),
-      r.hits, r.accuracy and string.format(" (%.0f%% hit)", r.accuracy) or "", r.crits, T.Thousands(r.max),
-      (r.pet or 0) > 0 and ("\nPet: " .. T.Thousands(r.pet)) or ""))
-  end
+  if hovered then ui.SetTooltip(damageTip(r, st.fight) .. "\nClick for details") end
   if hit then openDetails(fightId, r.name) end
 end
 
@@ -295,55 +332,66 @@ local function ratesStrip(x0, y0, x1, y1, s)
   end
 end
 
+local function settings()
+  if st.details_open or command("settings") then sel.page = "settings" end
+end
+
 local function meter(x, y, w, h, s)
   local pad = 10 * s
   local f = st.fight
-  -- the title row: a live light, the name, Fight / Session and the details button (the close X is the frame's)
-  liveDot(x + pad + 4 * s, y + 14 * s, s, st.fighting)
-  T.Text(x + pad + 14 * s, y + 7 * s, "DPS METER", C.muted, T.font.small)
+  -- Keep settings one click away even before the first fight.
+  if T.Button("##dpssettings", x + 6 * s, y + 4 * s, x + 73 * s, y + 24 * s, s, "Settings") then settings() end
   if iconButton("##dpsdetails", x + w - 44 * s, y + 4 * s, 18 * s, s, st.details_open, "Fights and details (/dps details)",
         listIcon) then
-    P.command("details")
+    command("details")
+    sel.page = "fight"
   end
-  local v = segmented("##dpsview", x + w - 160 * s, y + 6 * s, x + w - 52 * s, y + 20 * s, s, VIEWS,
+  local v = segmented("##dpsview", x + 81 * s, y + 6 * s, x + w - 52 * s, y + 22 * s, s, VIEWS,
     st.settings and st.settings.view or "fight", T.font.tiny)
-  if v then P.set("view", v) end
+  if v then change("view", v) end
 
   -- the rate, and what the fight is
   local yy = y + 28 * s
-  if not f then
+  if not f or f.count == 0 then
     T.Text(x + w / 2, y + 36 * s, "No fights yet", C.muted, T.font.normal, "center")
-    T.Text(x + w / 2, y + 56 * s, "Hit something and the damage shows here.", C.faint, T.font.small, "center")
+    T.Text(x + w / 2, y + 56 * s, "Capturing " .. capturing(), C.faint, T.font.small, "center")
     if st.settings and st.settings.show_rates ~= false then
       ratesStrip(x + pad, y + h - pad - (RATES_H - 6) * s, x + w - pad, y + h - pad, s)
     end
     return
   end
-  local big = fmt(f.dps)
+  local big = dps(f.dps)
   local bw, bh = T.TextSize(big, T.font.large)
-  T.Text(x + pad, yy, big, C.text, T.font.large)
+  liveDot(x + pad + 3 * s, yy + bh / 2, s, st.fighting)
+  T.Text(x + pad + 14 * s, yy, big, C.text, T.font.large)
+  bw = bw + 14 * s
   T.Text(x + pad + bw + 4 * s, yy + bh - 13 * s, "dps", C.muted, T.font.small)
   local nameW = w - pad * 2 - bw - 40 * s
   local name = f.name .. ((f.extra or 0) > 0 and (" +" .. f.extra) or "")
   T.Text(x + w - pad, yy, T.Fit(name, nameW, T.font.normal), C.text, T.font.normal, "right")
   local sub
-  if f.id == 0 then
-    sub = (f.count or 0) .. " fights" .. DOT .. clock(f.duration) .. DOT .. fmt(f.total)
+  if f.id <= 0 then
+    sub = scope(f) .. DOT .. (f.count or 0) .. " fights" .. DOT .. clock(f.duration) .. DOT .. fmt(f.total)
   else
-    sub = (f.live and "LIVE  " or "") .. clock(f.duration) .. DOT .. fmt(f.total)
+    sub = scope(f) .. DOT .. clock(f.duration) .. DOT .. fmt(f.total)
       .. ((f.kills or 0) > 0 and (DOT .. f.kills .. (f.kills == 1 and " kill" or " kills")) or "")
   end
-  T.Text(x + w - pad, yy + 18 * s, sub, f.live and { 0.40, 0.88, 0.55, 1 } or C.faint, T.font.small, "right")
+  T.Text(x + w - pad, yy + 18 * s, T.Fit(sub, nameW, T.font.small), f.live and LIVE or C.faint, T.font.small, "right")
 
-  -- the last 40 seconds (none for the session)
+  if ui.IsMouseHoveringRect(x, yy, x + w, yy + 37 * s) then
+    local target = st.target and st.target ~= "" and st.target or "All targets"
+    ui.SetTooltip(string.format("Capturing %s%s%s\n%s%s%s damage over %.2f s",
+      capturing(), DOT, target, scope(f), DOT, T.Thousands(f.total), f.duration))
+  end
+
+  -- The last 40 seconds, or your average across the selected fights.
   yy = yy + 40 * s
-  if st.spark then
+  if st.spark and #st.spark > 0 then
     sparkline(x + pad, yy, x + w - pad, yy + 22 * s, st.spark, s, 40)
   else
     ui.DrawRectFilled(x + pad, yy, x + w - pad, yy + 22 * s, C.inset[1], C.inset[2], C.inset[3], C.inset[4] * 0.7, 4 * s)
-    local you = 0
-    for _, r in ipairs(st.rows or {}) do if r.name == st.me then you = r.dps end end
-    T.Text(x + w / 2, yy + 5 * s, "Your average " .. fmt(you) .. " dps over " .. clock(f.duration) .. " of fighting",
+    local you = f.my_dps or 0
+    T.Text(x + w / 2, yy + 5 * s, "Your average " .. dps(you) .. " dps over " .. clock(f.duration) .. " of fighting",
       C.muted, T.font.small, "center")
   end
   yy = yy + 30 * s
@@ -395,7 +443,10 @@ local function table_(id, x, y, w, h, s, rows, cols, opts)
   if #rows == 0 and opts.empty then
     T.Text(x + w / 2, top + 16 * s, opts.empty, C.faint, T.font.small, "center")
   end
-  for i, r in ipairs(rows) do
+  local first = math.max(1, math.floor((y + headH - top) / rowH) + 1)
+  local last = math.min(#rows, math.ceil((y + h - top) / rowH))
+  for i = first, last do
+    local r = rows[i]
     local y0 = top + (i - 1) * rowH
     local y1 = y0 + rowH
     local clicked = T.Hit(id .. "r" .. i, x + 2 * s, y0, x + w - 2 * s, y1 - 1)
@@ -468,20 +519,36 @@ local function graphFrame(x0, y0, x1, y1, s)
   ui.DrawRect(x0, y0, x1, y1, C.ink[1], C.ink[2], C.ink[3], 0.06, 6 * s, 1)
 end
 
+-- A copied fight is immutable until refresh() replaces it. Smooth once per new snapshot.
+local function graphData(fd)
+  if fd.plot then return fd.plot end
+  local n = #fd.timeline
+  local k = n > 120 and 10 or 5
+  local total = smooth(fd.timeline, n, k)
+  local top = 1
+  for i = 1, n do if total[i] > top then top = total[i] end end
+  local lines = {}
+  for si, series in ipairs(fd.series or {}) do
+    local col = CLASS[tonumber(series.class) or 0] and classColor(series.class) or SERIES[si]
+    lines[si] = { name = series.name, col = col, line = smooth(series.timeline, n, k) }
+  end
+  local offset = fd.head.offset or 0
+  local title = offset > 0 and ("DPS FROM " .. clock(offset)) or "DAMAGE PER SECOND"
+  fd.plot = { n = n, k = k, total = total, top = top * 1.1, lines = lines, offset = offset, title = title }
+  return fd.plot
+end
+
 -- Damage per second over the fight: the group's as a filled area, the top five as lines; hover reads a second.
 local function fightGraph(fd, x0, y0, x1, y1, s)
   graphFrame(x0, y0, x1, y1, s)
-  local n = #fd.timeline
-  if fd.head.live then n = math.max(n, math.floor(fd.head.duration + 0.5)) end
-  if n < 2 then
-    T.Text((x0 + x1) / 2, (y0 + y1) / 2 - 7 * s, "The graph fills in as the fight goes on", C.faint, T.font.small, "center")
+  local plot = graphData(fd)
+  local n, total, top, K = plot.n, plot.total, plot.top, plot.k
+  if n < 2 or fd.head.graph_omitted then
+    local label = fd.head.graph_omitted and "Graph omitted to fit saved history"
+      or fd.head.live and "The graph fills in as the fight goes on" or "No timeline available"
+    T.Text((x0 + x1) / 2, (y0 + y1) / 2 - 7 * s, label, C.faint, T.font.small, "center")
     return
   end
-  local K = n > 120 and 10 or 5
-  local total = smooth(fd.timeline, n, K)
-  local top = 1
-  for i = 1, n do if total[i] > top then top = total[i] end end
-  top = top * 1.1
   local gx0, gy0, gx1, gy1 = x0 + 10 * s, y0 + 22 * s, x1 - 50 * s, y1 - 18 * s
   local function px(i) return gx0 + (i - 1) / (n - 1) * (gx1 - gx0) end
   local function py(v) return gy1 - v / top * (gy1 - gy0) end
@@ -492,43 +559,44 @@ local function fightGraph(fd, x0, y0, x1, y1, s)
     ui.DrawLine(gx0, y, gx1, y, C.ink[1], C.ink[2], C.ink[3], k == 0 and 0.12 or 0.05, 1)
     if k > 0 then T.Text(gx1 + 6 * s, y - 6 * s, fmt(v), C.faint, T.font.tiny) end
   end
-  for k = 0, 4 do
-    local i = 1 + math.floor((n - 1) * k / 4 + 0.5)
-    T.Text(px(i), gy1 + 3 * s, clock(i - 1), C.faint, T.font.tiny, k == 0 and nil or (k == 4 and "right" or "center"))
+  local divisions = math.min(4, n - 1)
+  for k = 0, divisions do
+    local i = 1 + math.floor((n - 1) * k / divisions + 0.5)
+    T.Text(px(i), gy1 + 3 * s, clock(i - 1 + plot.offset), C.faint, T.font.tiny, k == divisions and "right" or "center")
   end
-  -- the group's area and line
+  -- At most one segment per two design pixels. Include the final partial segment.
   local a = C.accent
-  local step = math.max(1, math.floor(n / math.max(1, (gx1 - gx0) / (2 * s))))
-  for i = 1, n - 1, step do
-    local j = math.min(n, i + step)
-    local xa, xb = px(i), px(j)
-    local ya = math.min(py(total[i]), py(total[j]))
-    ui.DrawRectGradient(xa, ya, xb + 0.5, gy1, a[1], a[2], a[3], 0.30, a[1], a[2], a[3], 0.03)
-  end
-  for i = 1 + step, n, step do
-    ui.DrawLine(px(i - step), py(total[i - step]), px(i), py(total[i]), a[1], a[2], a[3], 1, 2 * s)
-  end
-  -- each of the top five
-  local smoothed = {}
-  for si, series in ipairs(fd.series or {}) do
-    local col = CLASS[tonumber(series.class) or 0] and classColor(series.class) or SERIES[si]
-    local line = smooth(series.timeline, n, K)
-    smoothed[si] = { name = series.name, col = col, line = line }
-    for i = 1 + step, n, step do
-      ui.DrawLine(px(i - step), py(line[i - step]), px(i), py(line[i]), col[1], col[2], col[3], 0.85, 1.4 * s)
+  local step = math.max(1, math.ceil((n - 1) * 2 * s / math.max(1, gx1 - gx0)))
+  local smoothed = plot.lines
+  for series = 0, #smoothed do
+    local line = series == 0 and total or smoothed[series].line
+    local col = series == 0 and a or smoothed[series].col
+    local alpha = series == 0 and 1 or 0.85
+    local width = (series == 0 and 2 or 1.4) * s
+    local xa, ya = gx0, py(line[1])
+    for i = 1, n - 1, step do
+      local j = math.min(n, i + step)
+      local xb, yb = px(j), py(line[j])
+      if series == 0 then
+        ui.DrawRectGradient(xa, math.min(ya, yb), xb + 0.5, gy1, a[1], a[2], a[3], 0.30, a[1], a[2], a[3], 0.03)
+      end
+      ui.DrawLine(xa, ya, xb, yb, col[1], col[2], col[3], alpha, width)
+      xa, ya = xb, yb
     end
   end
   -- the legend
   local lx = x0 + 10 * s
-  T.Text(lx, y0 + 5 * s, "DAMAGE PER SECOND", C.faint, T.font.tiny)
-  lx = lx + T.TextSize("DAMAGE PER SECOND", T.font.tiny) + 14 * s
+  T.Text(lx, y0 + 5 * s, plot.title, C.faint, T.font.tiny)
+  lx = lx + T.TextSize(plot.title, T.font.tiny) + 14 * s
   local function key(name, col)
     ui.DrawRectFilled(lx, y0 + 9 * s, lx + 10 * s, y0 + 11 * s, col[1], col[2], col[3], 1, 1 * s)
     local tw = T.Text(lx + 14 * s, y0 + 4 * s, name, C.muted, T.font.tiny)
     lx = lx + tw + 26 * s
   end
-  key("Group", C.accent)
-  for _, sm in ipairs(smoothed) do if lx < x1 - 80 * s then key(sm.name, sm.col) end end
+  key("Total", C.accent)
+  for _, sm in ipairs(smoothed) do
+    if lx < x1 - 80 * s then key(T.Fit(sm.name, x1 - lx - 22 * s, T.font.tiny), sm.col) end
+  end
   -- hover: the second under the mouse
   if ui.IsMouseHoveringRect(gx0, y0, gx1, y1) then
     local mx = ui.GetMousePos()
@@ -536,7 +604,7 @@ local function fightGraph(fd, x0, y0, x1, y1, s)
     local hx = px(i)
     ui.DrawLine(hx, gy0, hx, gy1, C.ink[1], C.ink[2], C.ink[3], 0.35, 1)
     ui.DrawCircleFilled(hx, py(total[i]), 3.5 * s, a[1], a[2], a[3], 1)
-    local lines = { clock(i - 1) .. "   group " .. fmt(total[i]) .. " dps" }
+    local lines = { clock(i - 1 + plot.offset) .. "   total " .. fmt(total[i]) .. " dps" }
     for _, sm in ipairs(smoothed) do
       ui.DrawCircleFilled(hx, py(sm.line[i]), 2.5 * s, sm.col[1], sm.col[2], sm.col[3], 1)
       lines[#lines + 1] = sm.name .. "   " .. fmt(sm.line[i])
@@ -549,8 +617,7 @@ end
 local function sessionGraph(list, x0, y0, x1, y1, s)
   graphFrame(x0, y0, x1, y1, s)
   T.Text(x0 + 10 * s, y0 + 5 * s, "DPS PER FIGHT", C.faint, T.font.tiny)
-  local fs = {}
-  for i = #list, 1, -1 do if list[i].id ~= 0 then fs[#fs + 1] = list[i] end end
+  local fs = list
   if #fs == 0 then return end
   local top = 1
   for _, f in ipairs(fs) do if f.dps > top then top = f.dps end end
@@ -568,13 +635,13 @@ local function sessionGraph(list, x0, y0, x1, y1, s)
     local by = gy1 - f.dps / top * (gy1 - gy0)
     local hit = T.Hit("##dpssg" .. f.id, cx - slot / 2, gy0, cx + slot / 2, gy1)
     local hovered = ui.IsItemHovered()
-    local col = f.live and { 0.40, 0.88, 0.55 } or C.accent
+    local col = f.live and LIVE or C.accent
     ui.DrawRectGradient(cx - bw / 2, by, cx + bw / 2, gy1, col[1], col[2], col[3], hovered and 0.95 or 0.70,
       col[1], col[2], col[3], 0.20)
     ui.DrawRectFilled(cx - bw / 2, by, cx + bw / 2, by + 2 * s, col[1], col[2], col[3], 1, 1 * s)
     if hovered then
       ui.SetTooltip(string.format("%s%s\n%s dps%s%s%s%s\nClick to open it", f.name,
-        (f.extra or 0) > 0 and (" +" .. f.extra) or "", fmt(f.dps), DOT, clock(f.duration), DOT, f.when))
+        (f.extra or 0) > 0 and (" +" .. f.extra) or "", dps(f.dps), DOT, clock(f.duration), DOT, f.when))
     end
     if hit then sel.fight = f.id end
   end
@@ -593,6 +660,22 @@ local function tile(x0, y0, x1, y1, s, caption, value, sub, col)
   if sub then T.Text(x1 - 10 * s, y0 + 9 * s, sub, C.muted, T.font.tiny, "right") end
 end
 
+local function refreshAbilities()
+  if cache.fight and cache.actor ~= sel.actor then
+    cache.abilities = sel.actor and P.abilities(sel.fight, sel.actor) or {}
+    for _, a in ipairs(cache.abilities) do
+      a.label = a.name
+      if a.kind == "spell" then
+        if a.name == "Spells" then a.label = "Unknown direct / proc"
+        elseif a.name == "Pet: Spells" then a.label = "Pet: Unknown direct / proc" end
+      end
+      a.dps = a.dps or a.damage / cache.fight.head.duration
+    end
+    cache.actor = sel.actor
+  end
+end
+
+local KINDS = { melee = "Melee", spell = "Direct", dot = "DoT", ds = "Shield" }
 local function abilityPanel(x, y, w, h, s, fd)
   local who
   for _, r in ipairs(fd.damage) do if r.name == sel.actor then who = r end end
@@ -603,25 +686,26 @@ local function abilityPanel(x, y, w, h, s, fd)
   end
   local col = classColor(who.class)
   ui.DrawRectFilled(x + 10 * s, y + 12 * s, x + 13 * s, y + 40 * s, col[1], col[2], col[3], 1, 2 * s)
-  T.Text(x + 20 * s, y + 9 * s, T.Fit(who.name, w - 30 * s, T.font.normal), C.text, T.font.normal)
-  local facts = { who.hits .. " hits" }
-  if who.accuracy then facts[#facts + 1] = string.format("%.0f%% hit", who.accuracy) end
-  facts[#facts + 1] = who.crits .. " crits"
-  if (who.max or 0) > 0 then facts[#facts + 1] = "biggest " .. fmt(who.max) end
-  if (who.pet or 0) > 0 and who.damage > 0 then facts[#facts + 1] = "pet " .. pct(who.pet / who.damage * 100) end
-  T.Text(x + 20 * s, y + 27 * s, T.Fit(table.concat(facts, DOT), w - 30 * s, T.font.tiny), C.muted, T.font.tiny)
+  local label = who.name .. ((who.pet or 0) > 0 and (DOT .. "Pet " .. pct(who.pet / math.max(1, who.damage) * 100)) or "")
+  T.Text(x + 20 * s, y + 9 * s, T.Fit(label, w - 30 * s, T.font.normal), C.text, T.font.normal)
+  local melee = who.accuracy and string.format("%.1f%% melee", who.accuracy) or "No swings"
+  local facts = string.format("%s%s%d crits%s%d resists", melee, DOT, who.crits, DOT, who.resists or 0)
+  T.Text(x + 20 * s, y + 27 * s, T.Fit(facts, w - 30 * s, T.font.tiny), C.muted, T.font.tiny)
+  if ui.IsMouseHoveringRect(x, y, x + w, y + 46 * s) then ui.SetTooltip(damageTip(who, fd.head)) end
   local ab = cache.abilities
-  local topAb = ab[1] and ab[1].damage or 1
+  local topAb = ab[1] and math.max(1, ab[1].damage) or 1
   table_("##dpsab", x + 4 * s, y + 48 * s, w - 8 * s, h - 52 * s, s, ab, {
-    { "Ability", 0, nil, function(r) return r.name, C.text end },
-    { "Damage", 60, "right", function(r) return fmt(r.damage), C.text end },
-    { "%", 40, "right", function(r) return pct(r.pct) end },
-    { "Hits", 40, "right", function(r) return tostring(r.hits) end },
+    { "Ability", 0, nil, function(r) return r.label, C.text end },
+    { "Damage", 54, "right", function(r) return fmt(r.damage), C.text end },
+    { "DPS", 44, "right", function(r) return dps(r.dps) end },
+    { "%", 34, "right", function(r) return pct(r.pct) end },
+    { "Hits", 38, "right", function(r) return tostring(r.hits) end },
   }, {
     bar = function(r) return r.damage / topAb, KIND_COLOR[r.kind] or C.accent end,
     tip = function(r)
-      return string.format("%s\n%s damage in %d hits, %s on average, %s at most", r.name, T.Thousands(r.damage),
-        r.hits, fmt(r.avg), T.Thousands(r.max))
+      return string.format("%s\n%s damage in %d hits, %s on average, %s at most\n%.2f DPS over %.2f s",
+        (KINDS[r.kind] or "Damage") .. DOT .. r.label, T.Thousands(r.damage), r.hits, fmt(r.avg), T.Thousands(r.max),
+        r.dps, fd.head.duration)
     end,
     empty = "No damage",
   })
@@ -635,37 +719,63 @@ local function fightPage(x, y, w, h, s)
     return
   end
   local hd = fd.head
-  -- the title, what and when, and a button
   local _, th = T.TextSize("Ag", T.font.large)
   local title = hd.name .. ((hd.extra or 0) > 0 and ("  +" .. hd.extra .. " more") or "")
-  T.Text(x, y, T.Fit(title, w - 120 * s, T.font.large), C.text, T.font.large)
-  local bits = {}
-  if hd.id == 0 then
+  local right = x + w
+  local function action(id, label, width, hint)
+    local left = right - width * s
+    local hit = T.Button(id, left, y, right, y + 24 * s, s, label, { tooltip = hint })
+    right = left - 6 * s
+    return hit
+  end
+  if action("##dpsexport", "Export", 66, "Save this selection locally without chat lines") then
+    command("export", hd.id)
+  end
+  if action("##dpsreport", "Report", 66, "Print this selection in your own chat") then
+    command("report", hd.id)
+  end
+  if hd.live then
+    if action("##dpsend", "End fight", 82, "End this fight now (/dps end)") then command("end") end
+  elseif hd.id <= 0 then
+    if action("##dpsreset", "Reset rates", 92, "Count platinum and AA from now (/dps reset)") then
+      command("reset_rates")
+    end
+  else
+    if action("##dpsdel", "Delete", 62, "Forget this fight") and command("delete", hd.id) then
+      sel.fight = nil
+    end
+    local older = cache.older[hd.id]
+    if older and older.login and hd.login then
+      local armed = cache.merge == hd.id and cache.with == older.id and ui.GetTime() < cache.untilTime
+      if action("##dpsmerge", armed and "Confirm" or "Merge", 72,
+          "Join with the previous fight, including the gap\n" .. older.name .. DOT .. older.when) then
+        if armed then
+          command("merge", hd.id)
+          cache.merge = nil
+        else
+          cache.merge, cache.with, cache.untilTime = hd.id, older.id, ui.GetTime() + 5
+        end
+      end
+    end
+  end
+  T.Text(x, y, T.Fit(title, right - x, T.font.large), C.text, T.font.large)
+  local bits = { scope(hd) }
+  if hd.id <= 0 then
     bits[#bits + 1] = (hd.count or 0) .. " fights"
     bits[#bits + 1] = clock(hd.duration) .. " of fighting"
   else
-    if hd.zone ~= "" then bits[#bits + 1] = hd.zone end
-    if hd.when ~= "" then bits[#bits + 1] = hd.when end
+    bits[#bits + 1] = "#" .. hd.id
     bits[#bits + 1] = clock(hd.duration)
+    if hd.target and hd.target ~= "" then bits[#bits + 1] = "Focus " .. hd.target end
+    if hd.zone and hd.zone ~= "" then bits[#bits + 1] = hd.zone end
+    if hd.when and hd.when ~= "" then bits[#bits + 1] = hd.when end
   end
   if (hd.kills or 0) > 0 then bits[#bits + 1] = hd.kills .. (hd.kills == 1 and " kill" or " kills") end
   if (hd.deaths or 0) > 0 then bits[#bits + 1] = hd.deaths .. (hd.deaths == 1 and " death" or " deaths") end
-  T.Text(x, y + th + 3 * s, table.concat(bits, DOT), hd.live and { 0.40, 0.88, 0.55, 1 } or C.muted, T.font.small)
-  if hd.live then
-    if T.Button("##dpsend", x + w - 100 * s, y + 4 * s, x + w, y + 28 * s, s, "End fight",
-          { tooltip = "End this fight now (/dps end)" }) then
-      P.command("end")
-    end
-  elseif hd.id == 0 then
-    if T.Button("##dpsreset", x + w - 120 * s, y + 4 * s, x + w, y + 28 * s, s, "Reset per hour",
-          { tooltip = "Count platinum and AA per hour from now (/dps reset)" }) then
-      P.command("reset_rates")
-    end
-  else
-    if T.Button("##dpsdel", x + w - 100 * s, y + 4 * s, x + w, y + 28 * s, s, "Delete", { tooltip = "Forget this fight" }) then
-      P.command("delete", hd.id)
-      sel.fight = nil
-    end
+  local subtitle = table.concat(bits, DOT)
+  T.Text(x, y + th + 3 * s, T.Fit(subtitle, w, T.font.small), hd.live and LIVE or C.muted, T.font.small)
+  if ui.IsMouseHoveringRect(x, y + th + 3 * s, x + w, y + th + 22 * s) then
+    ui.SetTooltip(title .. "\n" .. subtitle .. string.format("\n%.2f DPS over %.2f s", hd.dps, hd.duration))
   end
 
   -- the totals
@@ -673,8 +783,8 @@ local function fightPage(x, y, w, h, s)
   local tw = (w - 3 * 10 * s) / 4
   local tiles = {
     { "DAMAGE", fmt(hd.total), nil, C.accent },
-    { "GROUP DPS", fmt(hd.dps), nil, C.accent },
-    { "YOUR DPS", fmt(hd.my_dps), hd.total > 0 and pct(hd.my_damage / hd.total * 100) .. " of it" or nil, C.gold },
+    { "TOTAL DPS", dps(hd.dps), nil, C.accent },
+    { "YOUR DPS", dps(hd.my_dps), hd.total > 0 and pct(hd.my_damage / hd.total * 100) .. " of it" or nil, C.gold },
     { "DAMAGE TAKEN", fmt(hd.taken), nil, C.hp },
   }
   for i, t in ipairs(tiles) do
@@ -683,7 +793,7 @@ local function fightPage(x, y, w, h, s)
   end
 
   -- for the session: platinum and AA, per hour
-  if hd.id == 0 and st.rates then
+  if hd.id <= 0 and st.rates then
     local r = st.rates
     ty = ty + 60 * s
     local since = "since " .. r.since
@@ -702,8 +812,8 @@ local function fightPage(x, y, w, h, s)
 
   -- the graph
   local gy = ty + 60 * s
-  local gh = math.max(110 * s, math.min(170 * s, h * 0.30))
-  if hd.id == 0 then sessionGraph(cache.list, x, gy, x + w, gy + gh, s)
+  local gh = math.max(84 * s, math.min(170 * s, h * 0.30, y + h - gy - 204 * s))
+  if hd.id <= 0 then sessionGraph(cache.groups[hd.id].fights, x, gy, x + w, gy + gh, s)
   else fightGraph(fd, x, gy, x + w, gy + gh, s) end
 
   -- the tables
@@ -714,21 +824,17 @@ local function fightPage(x, y, w, h, s)
   local bh = y + h - by
   if sel.tab == "done" then
     local lw = w * 0.52
-    local topV = fd.damage[1] and fd.damage[1].damage or 1
+    local topV = fd.damage[1] and math.max(1, fd.damage[1].damage) or 1
     table_("##dpsdone", x, by, lw, bh, s, fd.damage, {
       { "Name", 0, nil, nameCell },
       { "Damage", 70, "right", function(r) return fmt(r.damage), C.text end },
       { "%", 44, "right", function(r) return pct(r.pct) end },
-      { "DPS", 62, "right", function(r) return fmt(r.dps), C.text end },
+      { "DPS", 62, "right", function(r) return dps(r.dps), C.text end },
     }, {
       selected = function(r) return r.name == sel.actor end,
-      onClick = function(r) sel.actor = r.name end,
+      onClick = function(r) sel.actor = r.name refreshAbilities() end,
       bar = function(r) return r.damage / topV, classColor(r.class) end,
-      tip = function(r)
-        return string.format("%s\n%s damage, %s dps (%s while hitting)\n%d hits, %d misses, %d crits\nBiggest: %s%s",
-          r.name, T.Thousands(r.damage), fmt(r.dps), fmt(r.active_dps), r.hits, r.misses, r.crits,
-          T.Thousands(r.max), r.max_ability and (" (" .. r.max_ability .. ")") or "")
-      end,
+      tip = function(r) return damageTip(r, hd) end,
       empty = "No damage done",
     })
     abilityPanel(x + lw + 10 * s, by, w - lw - 10 * s, bh, s, fd)
@@ -740,9 +846,12 @@ local function fightPage(x, y, w, h, s)
       { "Taken", 74, "right", function(r) return fmt(r.taken), C.text end },
       { "%", 48, "right", function(r) return pct(r.pct) end },
     }, { bar = function(r) return r.taken / topT, C.hp end, empty = "Nobody was hit" })
-    local by_dealt = {}
-    for _, m in ipairs(fd.mobs) do if (m.dealt or 0) > 0 then by_dealt[#by_dealt + 1] = m end end
-    table.sort(by_dealt, function(a, b) return a.dealt > b.dealt end)
+    if not fd.by_dealt then
+      fd.by_dealt = {}
+      for _, m in ipairs(fd.mobs) do if (m.dealt or 0) > 0 then fd.by_dealt[#fd.by_dealt + 1] = m end end
+      table.sort(fd.by_dealt, function(a, b) return a.dealt > b.dealt end)
+    end
+    local by_dealt = fd.by_dealt
     local topD = by_dealt[1] and by_dealt[1].dealt or 1
     table_("##dpsdealt", x + lw + 10 * s, by, w - lw - 10 * s, bh, s, by_dealt, {
       { "Hit by", 0, nil, function(r) return r.name, C.text end },
@@ -750,76 +859,134 @@ local function fightPage(x, y, w, h, s)
       { "%", 48, "right", function(r) return pct(hd.taken > 0 and r.dealt / hd.taken * 100 or 0) end },
     }, { bar = function(r) return r.dealt / topD, C.danger end, empty = "No mob hit you" })
   else
-    local topM = fd.mobs[1] and fd.mobs[1].taken or 1
+    local topM = fd.mobs[1] and math.max(1, fd.mobs[1].taken) or 1
     table_("##dpsmobs", x, by, w, bh, s, fd.mobs, {
       { "Mob", 0, nil, function(r) return r.name, C.text end },
       { "Damage taken", 100, "right", function(r) return fmt(r.taken), C.text end },
       { "%", 50, "right", function(r) return pct(hd.total > 0 and r.taken / hd.total * 100 or 0) end },
       { "Dealt", 80, "right", function(r) return fmt(r.dealt) end },
-      { hd.id == 0 and "Kills" or "Status", 150, "right", function(r)
-        if hd.id == 0 then return tostring(r.kills or 0), (r.kills or 0) > 0 and C.text or C.faint end
+      { hd.id <= 0 and "Kills" or "Status", 150, "right", function(r)
+        if r.ambiguous then return (r.kills or 0) .. " kills (same name)", C.gold end
+        if hd.id <= 0 then return tostring(r.kills or 0), (r.kills or 0) > 0 and C.text or C.faint end
         if r.killed then return r.killer and ("Slain by " .. r.killer) or "Slain", { 0.40, 0.88, 0.55, 1 } end
-        return "Alive", C.faint
+        return "No kill seen", C.faint
       end },
     }, { bar = function(r) return r.taken / topM, C.accent end, empty = "No mobs" })
   end
 end
 
-local function optionsPage(x, y, w, h, s)
-  local S = st.settings or {}
-  local _, th = T.TextSize("Ag", T.font.large)
-  T.Text(x, y, "Options", C.text, T.font.large)
-  T.Text(x, y + th + 3 * s, "How fights are cut, who counts, and what is kept.", C.muted, T.font.small)
-  local yy = y + th + 34 * s
-  local labelW = 240 * s
-  local function row(text, hint)
-    T.Text(x, yy + 3 * s, text, C.text, T.font.normal)
-    if hint then T.Text(x, yy + 21 * s, hint, C.faint, T.font.tiny) end
-    ui.SetCursorScreenPos(x + labelW, yy)
+local SCOPES = {
+  { "group", "Group", "You and your group" },
+  { "raid", "Raid", "You and the members of your raid" },
+  { "everyone", "Everyone", "All visible players, including bystanders" },
+}
+
+local function sectionHeader(x, y, w, s, title)
+  T.Text(x, y, title, C.text, T.font.large)
+  if T.Button("##dpsback", x + w - 108 * s, y, x + w, y + 24 * s, s, "Back to fights") then
+    sel.page = "fight"
   end
-  row("Who counts", "Your group and its pets, or every player near you")
-  local who = segmented("##dpswho", x + labelW, yy + 2 * s, x + labelW + 220 * s, yy + 24 * s, s,
-    { { "group", "Group" }, { "everyone", "Everyone" } }, S.who)
-  if who then P.set("who", who) end
-  yy = yy + 46 * s
-  row("Pets", "A pet's damage counts for its owner")
+end
+
+local function settingsPage(x, y, w, h, s)
+  local S = st.settings
+  sectionHeader(x, y, w, s, "Settings")
+  ui.SetCursorScreenPos(x, y + 32 * s)
+  ui.BeginChild("##dpssettingsbody", w, h - 32 * s, false, ui.WindowFlags.NoBackground)
+  local yy = select(2, ui.GetCursorScreenPos())
+  local cx, edge = x + 158 * s, x + w - 20 * s
+  local function section(label)
+    T.Text(x, yy + 3 * s, label, C.accent, T.font.tiny)
+    ui.DrawLine(cx, yy + 9 * s, edge, yy + 9 * s, C.ink[1], C.ink[2], C.ink[3], 0.12, 1)
+    yy = yy + 22 * s
+  end
+  local function row(label)
+    T.Text(x, yy + 3 * s, label, C.text, T.font.small)
+    ui.SetCursorScreenPos(cx, yy)
+  end
+  local function slider(label, key, lo, hi, units)
+    row(label)
+    ui.SetNextItemWidth(math.min(280 * s, edge - cx))
+    local v, changed = ui.SliderInt("##dps" .. key, S[key], lo, hi, S[key] .. " " .. units)
+    if changed then change(key, v) end
+    yy = yy + 31 * s
+  end
+  section("CAPTURE")
+  row("Who counts")
+  local who = segmented("##dpswho", cx, yy, edge, yy + 21 * s, s, SCOPES, S.who)
+  if who then change("who", who) end
+  yy = yy + 29 * s
+  if S.who == "raid" and (st.scope ~= "raid" or not st.raid_available) then
+    T.Text(cx, yy, "No raid roster available. Counting your group.", C.gold, T.font.small)
+    yy = yy + 21 * s
+  end
+  row("Target filter")
+  local focused = st.target and st.target ~= ""
+  if T.Button("##dpsfocus", cx, yy, cx + 114 * s, yy + 23 * s, s, "Focus target",
+      { tooltip = "Count fights against your currently targeted NPC" }) then command("focus") end
+  if T.Button("##dpsunfocus", cx + 120 * s, yy, cx + 214 * s, yy + 23 * s, s, "All targets",
+      { enabled = focused }) then command("unfocus") end
+  T.Text(cx + 223 * s, yy + 4 * s, T.Fit(focused and st.target or "All targets", edge - cx - 223 * s, T.font.small),
+    focused and C.gold or C.muted, T.font.small)
+  yy = yy + 31 * s
+  row("Pets")
   local v, changed = ui.Checkbox("Merge pets into their owners##dpspets", S.merge_pets == true)
-  if changed then P.set("merge_pets", v) end
-  yy = yy + 46 * s
-  row("A fight ends after", "Seconds with no hit; sooner after a kill")
-  ui.SetNextItemWidth(220 * s)
-  local n
-  n, changed = ui.SliderInt("##dpsidle", S.idle or 6, 2, 60, (S.idle or 6) .. " seconds")
-  if changed then P.set("idle", n) end
-  yy = yy + 46 * s
-  row("Most bars in the meter", "It grows to fit each player, up to this many, and shrinks back")
-  ui.SetNextItemWidth(220 * s)
-  n, changed = ui.SliderInt("##dpsrows", S.rows or 6, 3, 12, (S.rows or 6) .. " players")
-  if changed then P.set("rows", n) end
-  yy = yy + 46 * s
-  row("Per hour", "Platinum looted and AA gained, under the meter's bars")
+  if changed then change("merge_pets", v) end
+  yy = yy + 31 * s
+  slider("Idle timeout", "idle", 2, 60, "seconds")
+  section("METER")
+  row("Show")
+  local view = segmented("##dpsmode", cx, yy, edge, yy + 21 * s, s, VIEWS, S.view)
+  if view then change("view", view) end
+  yy = yy + 31 * s
+  slider("Maximum bars", "rows", 3, 12, "players")
+  row("Hourly rates")
   v, changed = ui.Checkbox("Show platinum and AA per hour##dpsrates", S.show_rates ~= false)
-  if changed then P.set("show_rates", v) end
-  yy = yy + 46 * s
-  row("Fights kept", "The oldest go first; they are kept between logins")
-  ui.SetNextItemWidth(220 * s)
-  n, changed = ui.SliderInt("##dpshist", S.history or 40, 5, 60, (S.history or 40) .. " fights")
-  if changed then P.set("history", n) end
-  yy = yy + 56 * s
-  ui.DrawLine(x, yy, x + w, yy, C.ink[1], C.ink[2], C.ink[3], 0.08, 1)
-  yy = yy + 12 * s
-  ui.SetCursorScreenPos(x, yy)
-  ui.PushTextWrapPos(x + w - ui.GetWindowPos())
-  ui.TextColored(C.faint[1], C.faint[2], C.faint[3], 1,
-    "Damage is read from the combat lines in chat. What your chat filters hide is not counted, and the hit display"
-    .. " options must show full sentences (the default). Damage over time and damage shields count for the caster;"
-    .. " a pet's spells are not in chat, so only its melee counts.")
-  ui.PopTextWrapPos()
-  if T.Button("##dpsclear", x, y + h - 28 * s, x + 150 * s, y + h, s, "Clear all fights",
-        { tooltip = "Forget every fight kept (/dps clear)" }) then
-    P.command("clear")
-    sel.fight = nil
+  if changed then change("show_rates", v) end
+  yy = yy + 31 * s
+  section("HISTORY")
+  slider("Fights kept", "history", 5, 60, "fights")
+  row("Reset")
+  if T.Button("##dpsresetrates", cx, yy, cx + 126 * s, yy + 24 * s, s, "Reset hourly rates",
+      { tooltip = "Restart platinum and AA only" }) then command("reset_rates") end
+  local armed = cache.clearAt and ui.GetTime() < cache.clearAt
+  if T.Button("##dpsclear", cx + 136 * s, yy, cx + 278 * s, yy + 24 * s, s,
+      armed and "Confirm clear" or "Clear all fights", { danger = true, tooltip = "Forget all retained fights" }) then
+    if armed then
+      command("clear")
+      sel.fight, cache.clearAt = nil, nil
+    else
+      cache.clearAt = ui.GetTime() + 5
+    end
   end
+  yy = yy + 34 * s
+  ui.SetCursorScreenPos(x, yy)
+  ui.PushTextWrapPos(edge - ui.GetWindowPos())
+  ui.TextColored(C.faint[1], C.faint[2], C.faint[3], 1,
+    "Changing the roster scope or target starts a new segment. Login includes retained fights from this login. "
+    .. "History includes earlier logins. The oldest fights drop off first.\n"
+    .. "Capture depends on combat messages the server sends, range and filters. Hailstone supplies full hit "
+    .. "sentences before shortening them for display. Pet spells and procs count when reported.")
+  ui.PopTextWrapPos()
+  ui.EndChild()
+end
+
+local function capturePage(x, y, w, h, s)
+  sectionHeader(x, y, w, s, "Capture")
+  local now = ui.GetTime()
+  if now - cache.diagnosticAt >= 0.5 then
+    cache.diagnostics = P.diagnostics() or {}
+    cache.diagnosticAt = now
+  end
+  local focus = st.target and st.target ~= "" and st.target or "All targets"
+  local info = "Since script start" .. DOT .. "Now counting " .. capturing() .. DOT .. focus
+  T.Text(x, y + 34 * s, T.Fit(info, w, T.font.normal), C.text, T.font.normal)
+  T.Text(x, y + 58 * s, "Only messages received by this client can appear here.", C.muted, T.font.small)
+  table_("##dpsdiagnostics", x, y + 84 * s, w, h - 84 * s, s, cache.diagnostics, {
+    { "Category", 0, nil, function(r) return r.name, C.text end },
+    { "Events", 88, "right", function(r) return T.Thousands(r.count) end },
+    { "Damage", 120, "right", function(r) return T.Thousands(r.damage) end },
+  }, { empty = "No combat lines yet" })
 end
 
 -- ---------------------------------------------------------------- the details: the list down the left
@@ -835,22 +1002,24 @@ local function card(f, x0, y0, x1, y1, s, on)
     ui.DrawRectFilled(x0, y0, x1, y1, C.ink[1], C.ink[2], C.ink[3], 0.06, 6 * s)
   end
   local px = x0 + 12 * s
-  local right = f.id == 0 and ((f.count or 0) .. " fights") or clock(f.duration)
+  local right = f.id <= 0 and ((f.count or 0) .. " fights") or clock(f.duration)
   local rw = T.TextSize(right, T.font.tiny)
   local name = f.name .. ((f.extra or 0) > 0 and (" +" .. f.extra) or "")
   T.Text(px, y0 + 7 * s, T.Fit(name, x1 - px - rw - 14 * s, T.font.normal), on and C.text or C.text, T.font.normal)
   T.Text(x1 - 8 * s, y0 + 9 * s, right, C.faint, T.font.tiny, "right")
-  T.Text(px, y0 + 26 * s, fmt(f.total) .. DOT .. fmt(f.dps) .. " dps", C.muted, T.font.small)
+  T.Text(px, y0 + 26 * s, fmt(f.total) .. DOT .. dps(f.dps) .. " dps", C.muted, T.font.small)
   if f.live then
     local p = 0.6 + 0.4 * math.sin(ui.GetTime() * 4)
     T.Text(x1 - 8 * s, y0 + 27 * s, "LIVE", { 0.40, 0.88, 0.55, 1 }, T.font.tiny, "right", p)
-  elseif f.id ~= 0 then
+  elseif f.id > 0 then
     T.Text(x1 - 8 * s, y0 + 27 * s, f.ago, C.faint, T.font.tiny, "right")
   end
-  if hovered and f.id ~= 0 then
+  if hovered and f.id <= 0 then
+    ui.SetTooltip((f.id == -1 and VIEWS[2][3] or VIEWS[3][3]) .. "\n" .. clock(f.duration) .. " of fighting")
+  elseif hovered then
     ui.SetTooltip(string.format("%s%s\n%s%s%s%s%s damage, %s dps", f.name, (f.extra or 0) > 0 and (" and " .. f.extra
       .. " more") or "", f.zone ~= "" and (f.zone .. DOT) or "", f.when, DOT, clock(f.duration) .. DOT, fmt(f.total),
-      fmt(f.dps)))
+      dps(f.dps)))
   end
   return hit
 end
@@ -858,35 +1027,29 @@ end
 local function sidebar(x, y, w, h, s)
   ui.DrawRectFilled(x, y, x + w, y + h, C.inset[1], C.inset[2], C.inset[3], C.inset[4] * 0.6, 8 * s)
   T.Text(x + 12 * s, y + 9 * s, "FIGHTS", C.faint, T.font.tiny)
-  local count = 0
-  for _, f in ipairs(cache.list) do if f.id ~= 0 then count = count + 1 end end
-  T.Text(x + w - 12 * s, y + 9 * s, tostring(count), C.faint, T.font.tiny, "right")
+  T.Text(x + w - 12 * s, y + 9 * s, tostring(st.saved or 0) .. " saved", C.faint, T.font.tiny, "right")
   local cardH = 46 * s
   local yy = y + 26 * s
-  -- the session, then the fights in a list that scrolls
-  local session = { id = 0, name = "Session", extra = 0, total = 0, dps = 0, duration = 0, count = count }
-  local dur = 0
-  for _, f in ipairs(cache.list) do
-    session.total = session.total + f.total
-    dur = dur + f.duration
+  for id = -1, 0 do
+    if card(cache.groups[id], x + 6 * s, yy, x + w - 6 * s, yy + cardH, s,
+        sel.page == "fight" and sel.fight == id) then
+      sel.fight, sel.page = id, "fight"
+    end
+    yy = yy + cardH + 6 * s
   end
-  session.duration = dur
-  session.dps = dur > 0 and session.total / dur or 0
-  if card(session, x + 6 * s, yy, x + w - 6 * s, yy + cardH, s, sel.page == "fight" and sel.fight == 0) then
-    sel.fight, sel.page = 0, "fight"
-  end
-  yy = yy + cardH + 6 * s
   ui.DrawLine(x + 12 * s, yy - 3 * s, x + w - 12 * s, yy - 3 * s, C.ink[1], C.ink[2], C.ink[3], 0.08, 1)
-  local footH = 38 * s
+  local footH = 64 * s
   ui.SetCursorScreenPos(x, yy)
   ui.BeginChild("##dpsfights", w, y + h - footH - yy, false, ui.WindowFlags.NoBackground)
   local top = select(2, ui.GetCursorScreenPos())
-  for i, f in ipairs(cache.list) do
-    if f.id ~= 0 then
-      local cy = top + (i - 1) * (cardH + 4 * s)
-      if card(f, x + 6 * s, cy, x + w - 6 * s, cy + cardH, s, sel.page == "fight" and sel.fight == f.id) then
-        sel.fight, sel.page = f.id, "fight"
-      end
+  local step = cardH + 4 * s
+  local first = math.max(1, math.floor((yy - top) / step) + 1)
+  local last = math.min(#cache.list, math.ceil((y + h - footH - top) / step))
+  for i = first, last do
+    local f = cache.list[i]
+    local cy = top + (i - 1) * step
+    if card(f, x + 6 * s, cy, x + w - 6 * s, cy + cardH, s, sel.page == "fight" and sel.fight == f.id) then
+      sel.fight, sel.page = f.id, "fight"
     end
   end
   ui.SetCursorScreenPos(x, top + #cache.list * (cardH + 4 * s))
@@ -895,79 +1058,147 @@ local function sidebar(x, y, w, h, s)
   if #cache.list == 0 then
     T.Text(x + w / 2, yy + 20 * s, "None yet", C.faint, T.font.small, "center")
   end
-  -- the foot: options
+  -- Persistent shortcuts, including when there are no fights.
   local fy = y + h - footH + 6 * s
   ui.DrawLine(x + 12 * s, fy - 4 * s, x + w - 12 * s, fy - 4 * s, C.ink[1], C.ink[2], C.ink[3], 0.08, 1)
-  if iconButton("##dpsopts", x + 8 * s, fy + 2 * s, 24 * s, s, sel.page == "options", "Options", gearIcon) then
-    sel.page = sel.page == "options" and "fight" or "options"
+  local msg = st.error or st.notice or ("Counting " .. capturing())
+  T.Text(x + 10 * s, fy + 2 * s, T.Fit(msg, w - 20 * s, T.font.small), st.error and C.gold or C.muted, T.font.small)
+  if ui.IsMouseHoveringRect(x, fy, x + w, fy + 20 * s) then ui.SetTooltip(msg) end
+  local mid = x + w / 2
+  if T.Button("##dpsopts", x + 8 * s, fy + 24 * s, mid - 3 * s, fy + 51 * s, s, "Settings",
+      { primary = sel.page == "settings" }) then settings() end
+  if T.Button("##dpsdiag", mid + 3 * s, fy + 24 * s, x + w - 8 * s, fy + 51 * s, s, "Capture",
+      { primary = sel.page == "capture", tooltip = "Check counted and excluded combat lines" }) then
+    sel.page = "capture"
   end
-  T.Text(x + 38 * s, fy + 7 * s, (st.settings and st.settings.who == "everyone") and "Counting everyone"
-    or "Counting your group", C.faint, T.font.small)
 end
 
--- What the details show, read again when a fight changes (at most four times a second) or the choice changes.
-local function refresh()
+-- Build both summary cards from the same retained list. Their graphs run oldest first.
+local function summary(id, name)
+  local out = { id = id, name = name, total = 0, duration = 0, dps = 0, fights = {} }
+  for i = #cache.list, 1, -1 do
+    local f = cache.list[i]
+    if id == 0 or f.login then
+      out.fights[#out.fights + 1] = f
+      out.total = out.total + f.total
+      out.duration = out.duration + f.duration
+    end
+  end
+  out.count = #out.fights
+  out.dps = out.total / math.max(1, out.duration)
+  return out
+end
+
+local function refreshList()
   local now = ui.GetTime()
-  local changed = st.list_rev ~= cache.rev
-  if changed and now - cache.at < 0.25 and cache.fight then changed = false end
-  if changed then
-    cache.list = P.list() or {}
-    cache.rev, cache.at = st.list_rev, now
+  if cache.groups and (st.list_rev == cache.rev or now - cache.at < 0.25) then return end
+  cache.list = P.list() or {}
+  cache.groups = { [-1] = summary(-1, "This login"), [0] = summary(0, "History") }
+  cache.older, cache.byId = {}, {}
+  for i, f in ipairs(cache.list) do
+    cache.byId[f.id] = f
+    cache.older[f.id] = cache.list[i + 1]
   end
-  -- the choice: kept while it exists, else the newest fight
-  local found = sel.fight == 0
-  for _, f in ipairs(cache.list) do if f.id == sel.fight then found = true end end
-  if not found then sel.fight = cache.list[1] and cache.list[1].id or 0 end
-  local key = tostring(sel.fight)
-  if changed or cache.fightKey ~= key then
-    cache.fight = (#cache.list > 0) and P.fight(sel.fight) or nil
-    cache.fightKey = key
-    cache.abKey = nil
+  cache.rev, cache.at = st.list_rev, now
+  -- A live update to another fight need not invalidate the historical graph being inspected.
+  local old = cache.fight and cache.fight.head
+  local nextHead = old and cache.byId[old.id]
+  if not nextHead or old.live or nextHead.live or old.duration ~= nextHead.duration or old.graph_omitted ~= nextHead.graph_omitted
+      or old.total ~= nextHead.total or old.taken ~= nextHead.taken then
+    cache.fightKey = nil
   end
-  local fd = cache.fight
-  if fd then
-    local present = false
-    for _, r in ipairs(fd.damage) do if r.name == sel.actor then present = true end end
-    if not present then
-      sel.actor = nil
-      for _, r in ipairs(fd.damage) do if r.name == st.me then sel.actor = r.name end end
-      if not sel.actor and fd.damage[1] then sel.actor = fd.damage[1].name end
+end
+
+local function refreshFight()
+  if not sel.fight then sel.fight = st.fight and st.fight.id end
+  if not cache.groups[sel.fight] and not cache.byId[sel.fight] then
+    sel.fight = cache.list[1] and cache.list[1].id or 0
+  end
+  if cache.fightKey ~= sel.fight then
+    local group = cache.groups[sel.fight]
+    cache.fight = (not group or group.count > 0) and P.fight(sel.fight) or nil
+    cache.fightKey, cache.actor = sel.fight, nil
+    if cache.merge ~= sel.fight then cache.merge = nil end
+    local fd = cache.fight
+    if fd then
+      local present, mine = false, nil
+      for _, r in ipairs(fd.damage) do
+        if r.name == sel.actor then present = true end
+        if r.name == st.me then mine = r.name end
+      end
+      if not present then sel.actor = mine or (fd.damage[1] and fd.damage[1].name) end
     end
-    local abKey = key .. "/" .. tostring(sel.actor) .. "/" .. tostring(cache.rev)
-    if cache.abKey ~= abKey then
-      cache.abilities = sel.actor and P.abilities(sel.fight, sel.actor) or {}
-      cache.abKey = abKey
-    end
   end
+  refreshAbilities()
 end
 
 local function details(x, y, w, h, s)
   scale = s
-  refresh()
+  refreshList()
   local sideW = 230 * s
   sidebar(x, y, sideW, h, s)
   local cx = x + sideW + 16 * s
   local cw = w - sideW - 16 * s
-  if sel.page == "options" then optionsPage(cx, y, cw, h, s) else fightPage(cx, y, cw, h, s) end
+  if sel.page == "settings" then
+    settingsPage(cx, y, cw, h, s)
+  elseif sel.page == "capture" then
+    capturePage(cx, y, cw, h, s)
+  else
+    refreshFight()
+    fightPage(cx, y, cw, h, s)
+  end
 end
 
+local meterOptions = {
+  shown = function() return st.open end,
+  size = compactSize,
+  place = function(W, H, w, h) return W - w - 40, H * 0.55 end,
+  onClose = function() command("close") end,
+}
+local dialogOptions = {
+  keepTitle = true,
+  size = function() return 1000, 680 end,
+  resizable = { 860, 560 },
+  place = function(W, H, w, h) return (W - w) / 2, (H - h) / 2 end,
+  onClose = function() command("close_details") end,
+}
+
 ui.window("DPS Meter", function()
-  P = eq.Plugin("dpsmeter")
-  if not P or not eq.InGame() then return end
-  st = P.state() or {}
+  if not eq.InGame() then
+    P, cache, nextRead = nil, nil, 0
+    return
+  end
+  if not P then
+    P = eq.Plugin("dpsmeter")
+    if not P then return end
+    -- The host creates a closure per plugin member lookup. Reuse both hot calls.
+    visible, state = P.visible, P.state
+  end
+  local shown = visible and visible()
+  if shown == false then
+    nextRead = 0
+    return
+  end
+  local now = ui.GetTime()
+  if now >= nextRead or shown == nil then
+    local data = state()
+    if not data then
+      P, cache, nextRead = nil, nil, 0
+      return
+    end
+    if not cache or data.epoch ~= cache.epoch then
+      reset()
+      cache.epoch = data.epoch
+      shownH, lastT = nil, nil
+    end
+    if data.settings_request and data.settings_request ~= (cache.settingsRequest or 0) then
+      sel.page = "settings"
+      cache.settingsRequest = data.settings_request
+    end
+    st, nextRead = data, now + 0.1
+  end
   if not st.open and not st.details_open then return end
-  hud.Window(nil, "DPS Meter", {
-    shown = function() return st.open end,
-    size = compactSize,
-    place = function(W, H, w, h) return W - w - 40, H * 0.55 end,
-    onClose = function() P.command("close") end,
-  }, meter)
-  hud.Dialog(DETAILS_KEY, "DPS Meter", {
-    shown = st.details_open == true,
-    keepTitle = true,
-    size = function() return 1000, 680 end,
-    resizable = { 860, 560 },
-    place = function(W, H, w, h) return (W - w) / 2, (H - h) / 2 end,
-    onClose = function() P.command("close_details") end,
-  }, details)
+  hud.Window(nil, "DPS Meter", meterOptions, meter)
+  dialogOptions.shown = st.details_open == true
+  hud.Dialog(DETAILS_KEY, "DPS Meter", dialogOptions, details)
 end)

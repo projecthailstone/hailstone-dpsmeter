@@ -1,5 +1,4 @@
--- The pure parts of DPS Meter, tested with plain Lua 5.5 or 5.4 (no client): lua5.5 tests/run.lua
--- init.lua and the window read the game and are not covered here.
+-- Plain Lua 5.5 or 5.4, with a simulated client for the script and window.
 local root = arg[0]:match("^(.*)/tests/run%.lua$") or "."
 package.path = root .. "/dpsmeter/?.lua;" .. root .. "/tests/?.lua;" .. package.path
 
@@ -28,7 +27,8 @@ function case(name, fn)
   end
 end
 
-for _, file in ipairs({ "test_parse", "test_fights", "test_rates" }) do
+for _, file in ipairs({ "test_parse", "test_fights", "test_rates", "test_roster", "test_history",
+    "test_report", "test_script", "test_ui" }) do
   require(file)
 end
 

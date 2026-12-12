@@ -76,11 +76,45 @@ end)
 
 case("parse: other lines are not events", function()
   eq(parse.line("Soandso tells you, 'I hit a rat for 5 points of damage.'"), nil, "a tell quoting a hit")
-  eq(parse.line("You have taken 50 points of damage."), nil, "a spell on you: no attacker")
+  local _, reason = parse.line("Soandso tells you, 'I hit a rat for 5 points of damage.'")
+  eq(reason, nil, "a quoted hit isn't unreadable combat")
   eq(parse.line("You begin casting Poison Bolt."), nil)
   eq(parse.line(""), nil)
   eq(parse.line(nil), nil)
   eq(parse.display_name("a_gnoll_pup01"), "a gnoll pup")
+  eq(parse.display_name("##The_Old_Guard01"), "The Old Guard")
+end)
+
+case("parse: incoming spells without caster, rampage variants and personal resists", function()
+  local e = ev("You have taken 1 point of damage.")
+  eq(e.kind, "spell") eq(e.amount, 1) eq(e.dst, ME) eq(e.unknown, true)
+  e = ev("Cold bites at you.  You have taken 1,000 points of damage.")
+  eq(e.src, "Unknown spell source") eq(e.amount, 1000) eq(e.unknown, true)
+  e = ev("A rat hits YOU for 75 points of damage. (Rampage)")
+  eq(e.kind, "melee") eq(e.ability, "hit") eq(e.dst, ME) eq(e.amount, 75) eq(e.special, "Rampage")
+  e = ev("A wolf bites Soandso for 6 points of damage. (Wild Rampage)")
+  eq(e.src, "A wolf") eq(e.special, "Wild Rampage")
+  e = ev("Your target resisted the Flame of Light spell.")
+  eq(e.kind, "resist") eq(e.src, ME) eq(e.amount, nil) eq(e.ability, "Flame of Light")
+  eq(parse.line("You resist the Flame of Light spell!"), nil)
+  eq(parse.line("A rat tells you, 'You have taken 35 points of damage.'"), nil)
+end)
+
+case("parse: diagnose unreadable numeric damage without inventing hits", function()
+  for _, text in ipairs({
+    "A rat hits YOU for 15 points of damage. (Unknown)",
+    "You hit a rat for 1,2,3 points of damage.",
+    "You hit a rat for ,500 points of non-melee damage.",
+    "You hit a rat for 1234,567 points of non-melee damage.",
+    "You hit a rat for 12345678901234567890123 points of non-melee damage.",
+    "You whack a rat for 45 points of damage.",
+  }) do
+    local e, reason = parse.line(text)
+    eq(e, nil) eq(reason, "unrecognized")
+  end
+  eq(ev("You hit a rat for 12,345,678 points of non-melee damage.").amount, 12345678)
+  local _, reason = parse.line("You begin casting Fire.")
+  eq(reason, nil)
 end)
 
 case("parse: squash meets the server's CleanMobName", function()
