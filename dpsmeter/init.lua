@@ -1,134 +1,61 @@
--- DPS Meter for Hailstone: reads the combat lines in chat and keeps fights, for two windows.
---   The meter (opens with the script; /dps, or the EQ menu's Plugins > DPS Meter): the fight now (or the last one),
---           or the whole session, as a bar per player with their damage and damage per second, and a graph.
---   The details (its list button, or /dps details): every fight kept, newest first; for the chosen one a graph of
---           damage per second, each player's damage, rate, hits, accuracy, crits and biggest hit, their abilities,
---           the damage each took, and the mobs.
---   Both show platinum (looted, and sold for you by NMSloot) and AA gained per hour since the script started (lib/rates.lua; /dps reset starts
---           them again).
---
--- Who counts: you, your group and their pets (or every player, Options > Everyone), hitting an NPC or hit by one.
--- A fight starts at the first such hit and ends when nothing has hit for a while (Options), sooner after a kill.
--- Damage is read from chat (lib/parse.lua), so what your chat filters hide is not counted, and the hit display
--- modes must show full sentences (the default).
---
--- /dps [show | details | end | clear | reset | everyone | group]
--- Settings and the fights are kept per server and character in scripts/config/dpsmeter/.
+-- The script owns capture and saved fights. Both Modern windows read the same views and settings.
 local mq = require('mq')
 local hs = require('hailstone')
 local parse = require('lib.parse')
 local fights = require('lib.fights')
 local rates = require('lib.rates')
+local roster = require('lib.roster').new(mq, hs)
+local history = require('lib.history')
+local report = require('lib.report')
+local capture = require('lib.capture')
 
 local TICK_MS = 50
-local SPAWNS_MS = 1000
-
 local DEFAULTS = { idle = 6, who = "group", merge_pets = true, history = 40, rows = 6, view = "fight", show_rates = true }
 local LIMITS = { idle = { 2, 60 }, history = { 5, 60 }, rows = { 3, 12 } }
-local S = {}
-for k, v in pairs(DEFAULTS) do S[k] = v end
+local SCOPES = { group = true, raid = true, everyone = true }
+local VIEWS = { fight = true, login = true, session = true } -- session is the original saved-history view
+local function setting(k, value)
+  if DEFAULTS[k] == nil or type(value) ~= type(DEFAULTS[k]) then return nil end
+  if k == "who" and not SCOPES[value] or k == "view" and not VIEWS[value] then return nil end
+  local lim = LIMITS[k]
+  if lim then return math.max(lim[1], math.min(lim[2], math.floor(value))) end
+  return value
+end
 
-local F = fights.new({ idle_ms = S.idle * 1000, max_history = S.history })
-local R = rates.new(mq.gettime(), os.time()) -- platinum and AA per hour
-local AA_MS = 1000
-local aa_at = -1e9
-local open = true
-local details_open = false
-local paths = nil         -- this character's settings and fights files
-local settings_dirty, history_dirty = nil, nil
-local save_warned = false -- said once that the fights file could not hold every fight (fights.save)
-local rev = 1             -- bumped when a setting changes (the window reads the settings again)
+local function settings(saved)
+  local s = {}
+  for k, v in pairs(DEFAULTS) do
+    local x = setting(k, saved[k])
+    if x == nil then x = v end
+    s[k] = x
+  end
+  return s
+end
+
+local S, F = settings({}), fights.new()
+local R, counters = rates.new(mq.gettime(), os.time()), capture.new()
+local ctx = { classify = function(n) return roster:classify(n) end }
+local zone, aa_at = 0, -1e9
+local open, details_open, settings_request = true, false, 0
+local paths, settings_dirty, history_dirty
+local saved_count, save_error, notice, notice_until = 0, nil, nil, 0
+local rev, epoch = 1, tostring(mq.gettime())
+local sessions, state_cache = {}, nil
 
 local function say(text) hs.chat('[DPS Meter] ' .. text, 15) end
-
--- ---------------------------------------------------------------- who is who
-
-local me = ""
-local zone = 0
-local by_name = {}   -- lower-case shown name -> { name, npc, owner (id), class, id }
-local by_id = {}     -- spawn id -> the same
-local by_squash = {} -- parse.squash(shown name) -> the same, for lines whose names lost their spaces
-local group = {}     -- lower-case name -> true
-local spawns_at = -1e9
-
-local function read_spawns(now)
-  spawns_at = now
-  local p = hs.player()
-  me = p and p.name or me
-  local all = hs.spawns() or {}
-  local names, ids = {}, {}
-  for _, s in pairs(all) do
-    if not s.corpse then
-      local shown = parse.display_name(s.name)
-      local e = { name = shown, npc = s.npc, owner = s.owner or 0, class = s.class, id = s.id, merc = s.mercenary }
-      ids[s.id] = e
-      -- a live spawn wins over a corpse of the same name, and over one already seen
-      names[shown:lower()] = e
-    end
-  end
-  -- names that went (a mob killed and rotted, a pet dismissed) are remembered for the zone: their lines still come
-  for k, e in pairs(by_name) do if not names[k] then names[k] = e end end
-  by_name, by_id = names, ids
-  by_squash = {}
-  for _, e in pairs(names) do
-    local k = parse.squash(e.name)
-    -- a name two spawns squash to is ambiguous: the live one wins, as in by_name
-    if not by_squash[k] or ids[e.id] == e then by_squash[k] = e end
-  end
-  group = {}
-  local n = tonumber(mq.TLO.Group.Members()) or 0
-  for i = 1, n do
-    local name = mq.TLO.Group.Member(i).Name()
-    if name and name ~= "" then group[parse.display_name(name):lower()] = true end
-  end
+local function feedback(ok, message)
+  notice, notice_until = message, mq.gettime() + 6000
+  rev = rev + 1
+  say(message)
+  return ok
 end
 
-local function player_side(name)
-  if name:lower() == me:lower() then return "me" end
-  if group[name:lower()] or S.who == "everyone" then return "friend" end
-  return "other"
+local function finish()
+  local done = fights.finish(F)
+  -- Explicit edits and segment boundaries save on the next script tick. Only idle fights debounce.
+  if done then history_dirty = 0 end
+  return done
 end
-
--- The kinds fights.event needs: me, friend (group, or any player with "everyone", and their pets), enemy (an NPC
--- that is no player's pet), or other.
-local classify
-classify = function(name, depth)
-  if not name or name == "" then return { side = "other" } end
-  if name:lower() == me:lower() then return { side = "me", name = me, class = by_name[me:lower()] and by_name[me:lower()].class } end
-  local e = by_name[name:lower()]
-  if not e and mq.gettime() - spawns_at > 250 then
-    read_spawns(mq.gettime()) -- a spawn that came since the last read
-    e = by_name[name:lower()]
-  end
-  e = e or by_squash[parse.squash(name)]
-  if e then
-    if not e.npc and not e.merc then
-      return { side = player_side(e.name), name = e.name, class = e.class }
-    end
-    if e.merc then -- (a mercenary counts on its own, as a group member does)
-      return { side = (S.who == "everyone" or group[e.name:lower()]) and "friend" or "other", name = e.name }
-    end
-    if e.owner ~= 0 then
-      local o = by_id[e.owner]
-      if o and not o.npc then
-        local side = player_side(o.name)
-        if side == "other" then return { side = "other", name = e.name } end
-        return { side = "friend", name = e.name, owner = o.name }
-      end
-      return { side = "enemy", name = e.name }
-    end
-    return { side = "enemy", name = e.name }
-  end
-  -- A swarm pet comes with no owner (stock EQEmu): it is named for its owner, "Soandso`s warder" or "Soandso's Pet".
-  local owner = name:match("^(.-)[`']s ")
-  if owner and owner ~= "" and (depth or 0) == 0 then
-    local o = classify(owner, 1)
-    if o.side == "me" or o.side == "friend" then return { side = "friend", name = name, owner = o.name } end
-  end
-  return { side = "other" }
-end
-
-local ctx = { classify = function(n) return classify(n) end }
 
 -- ---------------------------------------------------------------- settings and the fights kept
 
@@ -138,73 +65,98 @@ local function apply()
   fights.configure(F, { idle_ms = S.idle * 1000, max_history = S.history, merge_pets = S.merge_pets })
 end
 
-local function load_all()
+local function read(path)
+  local chunk = loadfile(path)
+  if chunk then
+    local ok, data = pcall(chunk)
+    if ok and type(data) == "table" then return data end
+  end
+  return {}
+end
+
+local function save_due(now, force)
+  if not paths then return end
+  if settings_dirty and (force or now - settings_dirty >= 1500) then
+    settings_dirty = nil
+    local ok, err = pcall(mq.pickle, paths.settings, S)
+    if not ok then say("Could not save settings (" .. tostring(err) .. ")") end
+  end
+  if history_dirty and (force or now >= history_dirty) then
+    history_dirty = nil
+    local path = paths.fights
+    local n, err = history.save(F, function(data) mq.pickle(path, data) end)
+    saved_count = n
+    local warning
+    if err then
+      warning = ("Saved %d of %d fights (%s)"):format(n, #F.history, tostring(err))
+      if not save_error then say(warning) end
+    end
+    save_error = warning
+    rev = rev + 1
+  end
+end
+
+local function load_all(now)
   local server = mq.TLO.EverQuest.Server() or ""
   local char = mq.TLO.Me.Name() or ""
   if server == "" or char == "" then return end
+  if paths and paths.server == server and paths.char == char then return end
+  if paths then
+    finish()
+    save_due(now, true)
+    R, counters = rates.new(now, os.time()), capture.new()
+    roster:reset()
+    zone, aa_at, ctx.target, ctx.scope = 0, -1e9, nil, nil
+    settings_request, notice, save_error = 0, nil, nil
+  end
   local base = "dpsmeter/" .. clean(server) .. "_" .. clean(char)
-  if paths and paths.base == base then return end
-  if paths then R = rates.new(mq.gettime(), os.time()) end -- another character: its own rates
-  paths = { base = base, settings = base .. ".lua", fights = base .. "_fights.lua" }
-  local chunk = loadfile(paths.settings)
-  local ok, t = false, nil
-  if chunk then ok, t = pcall(chunk) end
-  S = {}
-  for k, v in pairs(DEFAULTS) do S[k] = v end
-  if ok and type(t) == "table" then
-    for k, v in pairs(DEFAULTS) do
-      if type(t[k]) == type(v) then S[k] = t[k] end
-      -- a value saved before a limit came down (History went from 200 to 60) is brought into range
-      if LIMITS[k] and type(S[k]) == "number" then S[k] = math.max(LIMITS[k][1], math.min(LIMITS[k][2], math.floor(S[k]))) end
-    end
-  end
+  paths = { server = server, char = char, settings = base .. ".lua", fights = base .. "_fights.lua",
+    csv = base .. "_report.csv" }
+  S, F = settings(read(paths.settings)), fights.new()
   apply()
-  chunk = loadfile(paths.fights)
-  ok, t = false, nil
-  if chunk then ok, t = pcall(chunk) end
-  if ok then fights.restore(F, t) end
-  rev = rev + 1
+  history.restore(F, read(paths.fights))
+  saved_count = #F.history
+  sessions, state_cache = {}, nil
+  rev, epoch = rev + 1, tostring(now) .. "/" .. tostring(rev)
 end
-
-local function save_due(now)
-  if not paths then return end
-  if settings_dirty and now - settings_dirty > 1500 then
-    mq.pickle(paths.settings, S)
-    settings_dirty = nil
-  end
-  if history_dirty and now - history_dirty > 3000 then
-    local n, err = fights.save(F, function(list) mq.pickle(paths.fights, list) end)
-    history_dirty = nil
-    if err and not save_warned then
-      save_warned = true
-      say(string.format("only the newest %d of %d fights fit in the saved file; the others go when the script stops (%s)",
-        n, #F.history, tostring(err)))
-    end
-  end
-end
-
 
 local function set(key, value)
-  local d = DEFAULTS[key]
-  if d == nil or type(value) ~= type(d) then return false end
-  if key == "who" and value ~= "group" and value ~= "everyone" then return false end
-  if key == "view" and value ~= "fight" and value ~= "session" then return false end
-  if LIMITS[key] then value = math.max(LIMITS[key][1], math.min(LIMITS[key][2], math.floor(value))) end
+  value = setting(key, value)
+  if value == nil then return false end
+  if value == S[key] then return true end
+  if key == "who" or key == "merge_pets" then finish() end
   S[key] = value
   apply()
   settings_dirty = mq.gettime()
-  if key == "history" then history_dirty = mq.gettime() end
+  if key == "history" then history_dirty = settings_dirty end
   rev = rev + 1
   return true
+end
+
+-- A focus is deliberately a zone-local name. Chat identifies neither a spawn id nor an incarnation.
+local function focus(on)
+  local name
+  if on then
+    local p = hs.player()
+    local s = p and (p.target_id or 0) > 0 and hs.spawn and hs.spawn(p.target_id)
+    if not s or s.corpse or not s.npc or s.mercenary or (s.owner or 0) > 0 then
+      return feedback(false, "Target a live NPC first.")
+    end
+    name = parse.display_name(s.name)
+    if name == "" then return feedback(false, "Target has no combat name.") end
+  end
+  if name ~= ctx.target then finish() end
+  ctx.target = name
+  return feedback(true, name and ("Tracking " .. name .. " only.") or "Tracking all NPCs.")
 end
 
 -- ---------------------------------------------------------------- what the windows see
 
 local function reset_rates()
   rates.reset(R, mq.gettime(), os.time())
+  rev = rev + 1
 end
 
--- The rates for the windows: since when, and the per-hour numbers (nil in the first minute).
 local function rates_view()
   local r = rates.summary(R, mq.gettime())
   r.since = os.date("%H:%M", r.wall)
@@ -221,84 +173,95 @@ local function ago(wall)
 end
 
 local function title(f)
-  if f.id == 0 then return "Session", 0 end
+  if f.id == 0 then return "History", 0 end
+  if f.id == -1 then return "This login", 0 end
   if f.name then return f.name, f.extra or 0 end
   return fights.title(f)
 end
 
--- A fight's head: its name, length, totals, and the player's own share.
-local function head(f, live)
+local function head(f)
   local name, extra = title(f)
   local dur = f.duration or fights.duration(f)
-  local mine = f.actors[me]
+  local mine = f.actors[roster.me]
   return {
-    id = f.id, name = name, extra = extra, live = live == true, duration = dur, total = f.total, taken = f.taken,
+    id = f.id, name = name, extra = extra, live = f == F.current, duration = dur, total = f.total, taken = f.taken,
+    scope = f.scope or "legacy", target = f.target, login = f.login == true, offset = f.offset or 0,
+    graph_omitted = f.graph_omitted,
     dps = f.total / dur, kills = f.kills, deaths = #(f.deaths or {}), zone = f.zone or "",
     when = f.wall and os.date("%H:%M", f.wall) or "", ago = ago(f.wall), count = f.count,
     my_damage = mine and mine.damage or 0, my_dps = mine and mine.damage / dur or 0,
   }
 end
 
-local session_cache, session_rev = nil, -1
-
--- The session (every fight kept, and the one going on, as one), made again only when a fight changed.
-local function session()
-  if session_rev ~= F.rev or not session_cache then
-    session_cache, session_rev = fights.session(F), F.rev
+local function find(id)
+  if id == -1 or id == 0 then
+    local cache = sessions[id]
+    if not cache or cache.rev ~= F.rev then
+      cache = { rev = F.rev, data = fights.session(F, id == -1) }
+      sessions[id] = cache
+    end
+    return cache.data
   end
-  return session_cache
+  return fights.find(F, id)
 end
 
 local function view_fight()
-  if S.view == "session" then return session(), false end
-  if F.current and F.current.total > 0 then return F.current, true end
-  return F.history[1], false
+  if S.view == "session" then return find(0) end
+  if S.view == "login" then return find(-1) end
+  return F.current or F.history[1]
 end
 
 local function spark(f, n)
   local out = {}
   local tl = f.timeline or {}
   local last = #tl
-  if f == F.current then last = math.max(last, math.floor((mq.gettime() - f.start) / 1000) + 1) end
+  if f == F.current then
+    last = math.max(last, math.floor((mq.gettime() - f.start) / 1000) + 1 - (f.offset or 0))
+  end
   for i = math.max(1, last - n + 1), last do out[#out + 1] = tl[i] or 0 end
   return out
 end
 
+hs.ui_function("visible", function() return open or details_open end)
+hs.ui_function("diagnostics", function() return counters.rows end)
+
 hs.ui_function("state", function()
-  local f, live = view_fight()
+  -- Keep sorting and formatting off unchanged draws. Time affects rates, age and the live sparkline.
+  local second = math.floor(mq.gettime() / 1000)
+  local old = state_cache
+  if old and old.rev == rev and old.list_rev == F.rev and old.second == second then return old end
+  local f = view_fight()
   local out = {
-    open = open, details_open = details_open, rev = rev, list_rev = F.rev, me = me,
-    fighting = F.current ~= nil and F.current.total > 0, settings = S, rates = rates_view(),
+    open = open, details_open = details_open, rev = rev, list_rev = F.rev, me = roster.me,
+    fighting = F.current ~= nil, settings = S, rates = rates_view(), epoch = epoch, second = second,
+    settings_request = settings_request, raid_available = roster.raid_available, scope = roster.scope,
+    target = ctx.target or "", saved = saved_count, error = save_error, notice = notice,
   }
   if f then
-    out.fight = head(f, live)
+    out.fight = head(f)
     out.rows = fights.ranked(f)
     while #out.rows > S.rows do table.remove(out.rows) end
-    if f.id ~= 0 then out.spark = spark(f, 40) end
+    if f.id > 0 then out.spark = spark(f, 40) end
   end
+  state_cache = out
   return out
 end)
 
--- The fights kept, newest first, the one going on at the top.
 hs.ui_function("list", function()
   local out = {}
-  if F.current and F.current.total > 0 then out[#out + 1] = head(F.current, true) end
-  for _, f in ipairs(F.history) do out[#out + 1] = head(f, false) end
+  if F.current then out[1] = head(F.current) end
+  for _, f in ipairs(F.history) do out[#out + 1] = head(f) end
   return out
 end)
 
--- Everything about one fight (0: the session).
 hs.ui_function("fight", function(id)
-  id = tonumber(id) or 0
-  local f = id == 0 and session() or fights.find(F, id)
+  local f = find(tonumber(id) or 0)
   if not f then return nil end
-  local live = f == F.current
   local out = {
-    head = head(f, live), damage = fights.ranked(f, "damage"), taken = fights.ranked(f, "taken"),
+    head = head(f), damage = fights.ranked(f, "damage"), taken = fights.ranked(f, "taken"),
     mobs = fights.mobs(f), timeline = f.timeline or {}, series = {},
   }
-  if id ~= 0 then
-    -- the top five's own second-by-second damage, for the graph
+  if f.id > 0 then
     for i = 1, math.min(5, #out.damage) do
       local a = f.actors[out.damage[i].name]
       out.series[i] = { name = a.name, class = a.class, timeline = a.timeline or {} }
@@ -308,42 +271,86 @@ hs.ui_function("fight", function(id)
 end)
 
 hs.ui_function("abilities", function(id, name)
-  id = tonumber(id) or 0
-  local f = id == 0 and session() or fights.find(F, id)
+  local f = find(tonumber(id) or 0)
   if not f or type(name) ~= "string" then return {} end
   return fights.abilities(f, name)
 end)
 
-hs.ui_function("set", function(key, value) return set(key, value) end)
+-- ---------------------------------------------------------------- actions shared by the windows and /dps
 
-hs.ui_function("command", function(what, arg)
+-- Build large exports in the script loop so they can yield outside the UI callback.
+local pending
+local function run_report(job)
+  local f = find(job.id)
+  if not f or f.count == 0 then return false, "No fight to report." end
+  if job.csv then return report.export(mq, paths.csv, f, head(f)) end
+  return report.show(hs, f, head(f))
+end
+
+local function output()
+  if not pending then return end
+  local job = pending
+  pending = nil
+  if paths ~= job.paths then return end
+  local ok, result, message = pcall(run_report, job)
+  if not ok then return feedback(false, "Could not create report (" .. tostring(result) .. ")") end
+  return feedback(result, message)
+end
+
+local function command(what, arg)
   if what == "close" then open = false
   elseif what == "details" then details_open = not details_open
   elseif what == "close_details" then details_open = false
+  elseif what == "settings" then
+    details_open = true
+    settings_request = settings_request + 1
   elseif what == "end" then
-    if fights.finish(F) then history_dirty = mq.gettime() end
+    if not finish() then return feedback(false, "No fight going on.") end
   elseif what == "clear" then
     fights.clear(F)
-    history_dirty = mq.gettime()
+    history_dirty = 0
   elseif what == "reset_rates" then reset_rates()
   elseif what == "delete" then
-    if fights.remove(F, tonumber(arg) or -1) then history_dirty = mq.gettime() end
-  end
+    if not fights.remove(F, tonumber(arg) or -1) then return false end
+    history_dirty = 0
+  elseif what == "focus" or what == "unfocus" then
+    return focus(what == "focus")
+  elseif what == "merge" then
+    local id = tonumber(arg)
+    if arg == nil and F.history[1] then id = F.history[1].id end
+    if arg ~= nil and not id then return feedback(false, "Choose a numeric fight id.") end
+    local merged, err = fights.merge(F, id)
+    if not merged then return feedback(false, err or "Choose a finished fight with an older neighbor.") end
+    history_dirty = 0
+    return feedback(true, "Merged fights including the time between them.")
+  elseif what == "export" or what == "report" then
+    local id = tonumber(arg)
+    if arg == nil then
+      local f = view_fight()
+      id = f and f.id
+    end
+    if not paths or not id then return feedback(false, "Choose a fight first.") end
+    if pending then return feedback(false, "A report is already pending.") end
+    pending = { csv = what == "export", paths = paths, id = id }
+  else return false end
+  rev = rev + 1
   return true
-end)
+end
+
+hs.ui_function("set", set)
+hs.ui_function("command", command)
 hs.menu("DPS Meter", "/dps show")
 
--- ---------------------------------------------------------------- the command
-
-mq.bind('/dps', function(a)
+mq.bind('/dps', function(a, arg)
   a = (a or ""):lower()
-  if a == "" or a == "show" then open = not open
-  elseif a == "details" or a == "history" then details_open = not details_open
+  if a == "" or a == "show" then
+    open = not open
+    rev = rev + 1
+  elseif a == "details" or a == "history" then command("details")
   elseif a == "end" then
-    if fights.finish(F) then history_dirty = mq.gettime() say("fight ended.") else say("no fight going on.") end
+    if command("end") then say("fight ended.") end
   elseif a == "clear" then
-    fights.clear(F)
-    history_dirty = mq.gettime()
+    command("clear")
     say("fights cleared.")
   elseif a == "reset" then
     reset_rates()
@@ -353,47 +360,59 @@ mq.bind('/dps', function(a)
     say(string.format("since %s: %.1f platinum (%.1f looted, %.1f sold; %s/hour), %.2f AA (%s/hour).", r.since,
       r.plat, r.looted, r.sold, r.plat_hour and string.format("%.0f", r.plat_hour) or "-", r.aa,
       r.aa_hour and string.format("%.2f", r.aa_hour) or "-"))
-  elseif a == "everyone" or a == "group" then
+  elseif SCOPES[a] then
     set("who", a)
-    say(a == "everyone" and "counting every player." or "counting you, your group and pets.")
+    say(a == "raid" and "Counting the raid, or your group without a roster." or
+        a == "everyone" and "Counting every player." or "Counting you, your group and pets.")
+  elseif VIEWS[a] then
+    set("view", a)
+  elseif a == "settings" or a == "focus" or a == "unfocus" or a == "merge" or a == "export" or a == "report" then
+    command(a, arg)
   else
-    say("/dps [show | details | end | clear | rates | reset | everyone | group]")
+    say("/dps [show | details | settings | end | clear | rates | reset | group | raid | everyone | " ..
+        "fight | login | session | focus | unfocus | merge | report | export]")
   end
 end)
 
--- ---------------------------------------------------------------- the lines
+-- ---------------------------------------------------------------- incoming chat and the script tick
 
 mq.event('dpsmeter', '#*#', function(line)
   if rates.line(R, line) then return end
-  local ev = parse.line(line)
-  if not ev then return end
-  ctx.me = me
-  ctx.wall = os.time()
-  ctx.zone = mq.TLO.Zone.Name() or ""
-  fights.event(F, ev, mq.gettime(), ctx)
+  local ev, problem = parse.line(line)
+  if not ev then
+    if problem then capture.record(counters, nil, false, problem) end
+    return
+  end
+  local ok, reason, direction, paired = fights.event(F, ev, mq.gettime(), ctx)
+  capture.record(counters, ev, ok, reason, direction, paired)
 end)
-
--- ---------------------------------------------------------------- the loop
 
 while true do
   local now = mq.gettime()
-  load_all()
+  load_all(now)
   local p = hs.player()
   local z = p and p.zone_id or 0
   if z ~= zone then
-    -- a new zone: the fight there is over, and its names mean nothing here
-    if fights.finish(F) then history_dirty = now end
-    zone = z
-    by_name, by_id, by_squash = {}, {}, {}
-    spawns_at = -1e9
+    finish()
+    zone, ctx.target = z, nil
+    roster:reset()
+    rev = rev + 1
   end
-  if now - spawns_at > SPAWNS_MS then read_spawns(now) end
-  if now - aa_at > AA_MS then
+  roster:tick(now, p, S.who)
+  if ctx.scope ~= roster.scope then
+    finish()
+    ctx.scope = roster.scope
+    rev = rev + 1
+  end
+  ctx.me, ctx.wall, ctx.zone = roster.me, os.time(), mq.TLO.Zone.Name() or ""
+  if now - aa_at > 1000 then
     aa_at = now
     rates.aa_sample(R, mq.TLO.Me.AAPoints(), mq.TLO.Me.PctAAExp())
   end
   mq.doevents()
-  if fights.tick(F, mq.gettime()) then history_dirty = mq.gettime() end
+  if fights.tick(F, mq.gettime()) and not history_dirty then history_dirty = mq.gettime() + 3000 end
+  if notice and now >= notice_until then notice, rev = nil, rev + 1 end
+  output()
   save_due(now)
   mq.delay(TICK_MS)
 end
