@@ -2,8 +2,13 @@
 -- To print script-only warmed callback costs as well, run lua tests/run.lua --bench-ui.
 local root = arg[0]:match("^(.*)/tests/run%.lua$") or "."
 
-local function fixture()
+-- oldScript: a script without a tick (its tick answers nil; the window then counts the clock in 0.1 s steps).
+-- oldUi: a client without ui.Clock and ui.RedrawIn (the window then reads ui.GetTime, as it did before them).
+local function fixture(oldScript, oldUi)
   local clock, click, hover, item, x, y, render = 0
+  -- time and clock count the clock reads (ui.GetTime makes the window volatile, ui.Clock does not); wake is the
+  -- earliest RedrawIn asked for this draw; height is the meter's height this draw; tick counts the tick reads.
+  local calls = { time = 0, clock = 0, tick = 0 }
   local seen, color = {}, { 1, 1, 1, 1 }
   local function noop() end
   local function hit(id, x0, y0, x1, y1)
@@ -28,6 +33,7 @@ local function fixture()
       if opts.shown() then
         seen[title] = true
         local w, h = opts.size(1)
+        if title == "DPS Meter" then calls.height = h end
         body(0, 0, w, h, 1)
       end
     end,
@@ -40,7 +46,10 @@ local function fixture()
   }
   local ui = {
     window = function(_, fn) render = fn end,
-    GetTime = function() return clock end, GetWindowPos = function() return 0, 0 end,
+    GetTime = function() calls.time = calls.time + 1 return clock end,
+    Clock = function() calls.clock = calls.clock + 1 return clock end,
+    RedrawIn = function(s) calls.wake = math.min(calls.wake or math.huge, s) end,
+    GetWindowPos = function() return 0, 0 end,
     GetCursorScreenPos = function() return x, y end, SetCursorScreenPos = function(a, b) x, y = a, b end,
     IsItemHovered = function() return item == hover end, IsMouseHoveringRect = noop, IsItemActive = noop,
     SetTooltip = function(text) seen.tip = text end, WindowFlags = {},
@@ -49,6 +58,7 @@ local function fixture()
     DrawCircleFilled = noop, PushClipRect = noop, PopClipRect = noop, Dummy = noop, SetNextItemWidth = noop,
     PushTextWrapPos = noop, PopTextWrapPos = noop, TextColored = noop, Checkbox = noop, SliderInt = noop,
   }
+  if oldUi then ui.Clock, ui.RedrawIn = nil, nil end
   local row = { name = "Mage", class = 13, damage = 100, value = 100, pct = 100, dps = 1, max = 100,
     hits = 1, melee_hits = 0, spell_hits = 1, active_dps = 100, participation_dps = 2, crits = 1, spell_crits = 1,
     crit_damage = 100, crit_able_damage = 100 }
@@ -68,7 +78,8 @@ local function fixture()
   local timeline, series = {}, {}
   for i = 1, 900 do timeline[i] = i end
   for i = 1, 5 do series[i] = { name = "Actor" .. i, timeline = timeline } end
-  local calls = { state = 0, fight = 0, diagnostics = 0, spells = 0, targets = 0, recaps = 0, charm = 0 }
+  calls.state, calls.fight, calls.diagnostics = 0, 0, 0
+  calls.spells, calls.targets, calls.recaps, calls.charm = 0, 0, 0, 0
   local function heal(name)
     return { name = name, value = 240, pct = 100, hps = 2.4, active_hps = 24, hits = 3, avg = 80, max = 110,
       max_ability = "Test heal", crits = 1, hot_ticks = 2, other_amount = 160, hot_amount = 80, crit_amount = 120 }
@@ -94,6 +105,12 @@ local function fixture()
   local plugin = {
     visible = function() return data.open or data.details_open or (data.settings.charm_timer and data.charm ~= nil) end,
     state = function() calls.state = calls.state + 1 return data end,
+    -- An older script has no tick: the client's call answers nil, as here.
+    tick = function()
+      calls.tick = calls.tick + 1
+      if oldScript then return nil end
+      return math.floor(clock * 10)
+    end,
     list = function() return { table.unpack(list) } end, -- the real bridge returns a snapshot
     fight = function(id, metric)
       calls.id, calls.fight, calls.metric = id, calls.fight + 1, metric
@@ -163,6 +180,7 @@ local function fixture()
   assert(loadfile(root .. "/dpsmeter/ui/modern/dpsmeter.lua", "t", env))()
   local function draw(id, over, dt)
     clock, click, hover, seen = clock + (dt or 0.3), id, over, {}
+    calls.wake = nil
     render()
     assert(not click, "control unavailable " .. tostring(click))
     return seen
@@ -383,6 +401,135 @@ case("Modern charm tracker keeps observed durations separate from an optional re
   check(page["Charm timer"] and page["Young bear"] and contains(page, "0:30 left"), "independent timer")
   st.charm = nil
   check(not draw()["Charm timer"], "inactive timer hides")
+end)
+
+case("Modern meter at rest reads no clock and calls no volatile function", function()
+  local st, calls, draw, render = fixture()
+  st.open = true
+  draw()
+  local time, clock = calls.time, calls.clock
+  for _ = 1, 30 do render() end
+  eq(calls.time, time, "no ui.GetTime while nothing moves")
+  eq(calls.clock, clock, "no ui.Clock while nothing moves")
+  eq(calls.state, 1, "no script read while the tick stands")
+end)
+
+case("Modern meter eases to its new height exactly, then reads no clock", function()
+  local st, calls, draw = fixture()
+  st.open = true
+  draw()
+  eq(calls.height, 183, "one row and the rates strip")
+  st.rows = { st.rows[1], st.rows[1], st.rows[1], st.rows[1] }
+  local between = 0
+  for _ = 1, 300 do
+    draw(nil, nil, 0.03)
+    if calls.height > 183 and calls.height < 258 then between = between + 1 end
+    if calls.height == 258 then break end
+  end
+  eq(calls.height, 258, "ends exactly at the new height")
+  check(between > 0, "moves in between")
+  local reads = calls.time + calls.clock
+  draw(nil, nil, 0.03)
+  eq(calls.time + calls.clock, reads, "settled: no clock read")
+  eq(calls.height, 258)
+end)
+
+case("A window drawn on every refresh reads the script once per tick", function()
+  local st, calls, draw, render = fixture()
+  st.open = true
+  draw(nil, nil, 0)
+  local before = calls.state
+  for _ = 1, 60 do render() end
+  eq(calls.state, before, "sixty refreshes inside one tick read nothing")
+  draw(nil, nil, 0.15)
+  eq(calls.state, before + 1, "one read when the tick moves")
+end)
+
+case("A script without a tick is read at most once per 0.1 s, as before", function()
+  local st, calls, draw, render = fixture(true)
+  st.open = true
+  draw(nil, nil, 0)
+  local before = calls.state
+  render()
+  render()
+  eq(calls.state, before, "no extra read within 0.1 s")
+  draw(nil, nil, 0.15)
+  eq(calls.state, before + 1, "one read after 0.1 s")
+end)
+
+case("A command reads the script on the next draw, with the clock standing", function()
+  local st, calls, draw = fixture()
+  st.open = true
+  draw(nil, nil, 0)
+  local before = calls.state
+  draw("##dpsmetrichealing", nil, 0)
+  eq(st.settings.metric, "healing")
+  eq(calls.state, before, "the click's own draw reads nothing new")
+  draw(nil, nil, 0)
+  eq(calls.state, before + 1, "the change shows on the next draw")
+end)
+
+case("Clear history asks for a second click, lapses after five seconds, and asks for that draw", function()
+  local st, calls, draw = fixture()
+  st.details_open, st.settings_request = true, 2
+  draw()
+  local page = draw("##dpsclear", nil, 0)
+  check(page["Clear history"], "the first click shows the button before it arms")
+  page = draw(nil, nil, 0)
+  check(page["Confirm clear"], "armed on the next draw")
+  check(calls.wake and math.abs(calls.wake - 5) < 0.001, "asks for the draw that lapses it")
+  page = draw(nil, nil, 5.1)
+  check(page["Clear history"] and not page["Confirm clear"], "lapses after five seconds")
+  eq(calls.action, nil, "nothing cleared")
+end)
+
+case("Charm page polls twice a second and asks for the next poll", function()
+  local st, calls, draw = fixture()
+  st.details_open = true
+  draw("##dpscharm", nil, 0)
+  local before = calls.charm
+  draw(nil, nil, 0.2)
+  eq(calls.charm, before, "no poll inside half a second")
+  check(calls.wake and math.abs(calls.wake - 0.3) < 0.001, "asks for the next poll")
+  draw(nil, nil, 0.4)
+  eq(calls.charm, before + 1, "polls again when due")
+end)
+
+case("A live fight at rest reads no ui.GetTime, and its glow steps every 0.1 s", function()
+  local st, calls, draw = fixture()
+  st.open, st.fighting = true, true
+  draw(nil, nil, 0)
+  local time, clock = calls.time, calls.clock
+  for _ = 1, 10 do draw(nil, nil, 0.1) end
+  eq(calls.time, time, "no ui.GetTime while the fight is live and steady")
+  check(calls.clock > clock, "the glow reads ui.Clock")
+  check(calls.wake and math.abs(calls.wake - 0.1) < 0.001, "asks for the next glow step at 0.1 s")
+  eq(calls.fight, 0, "no fight read on a steady draw")
+  eq(calls.diagnostics, 0, "no capture poll outside Details")
+end)
+
+case("A live fight in Details at rest reads no ui.GetTime, and the LIVE pulse steps every 0.1 s", function()
+  local st, calls, draw, _, list = fixture()
+  st.details_open, st.fighting = true, true
+  list[1].live = true
+  draw(nil, nil, 0)
+  local page = draw(nil, nil, 0.1)
+  check(page.LIVE, "the LIVE tag shows")
+  local time = calls.time
+  for _ = 1, 10 do draw(nil, nil, 0.1) end
+  eq(calls.time, time, "no ui.GetTime while the fight is live and steady")
+  check(calls.wake and math.abs(calls.wake - 0.1) < 0.001, "asks for the next pulse step at 0.1 s")
+end)
+
+case("A client without ui.Clock or ui.RedrawIn reads ui.GetTime for the live glow, as before", function()
+  local st, calls, draw = fixture(false, true)
+  st.open, st.fighting = true, true
+  draw(nil, nil, 0)
+  local time = calls.time
+  draw(nil, nil, 0.1)
+  check(calls.time > time, "the glow reads ui.GetTime")
+  eq(calls.clock, 0, "no ui.Clock on this client")
+  eq(calls.wake, nil, "no RedrawIn on this client")
 end)
 
 if arg[1] == "--bench-ui" then

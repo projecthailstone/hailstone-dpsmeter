@@ -5,15 +5,41 @@ local T = hud.T
 local C = T.color
 local DETAILS_KEY = "DpsMeterDetailsWnd"
 
-local P, visible, state
-local nextRead = 0
+local P, visible, tick, state
+-- The script is read when its tick (a 0.1 s count) moves, or at once after a command. The window reads no clock
+-- for that: the kept answers of visible, tick and state say when it draws again.
+local seen = {}
 local function command(action, ...)
-  nextRead = 0
+  seen.tick = nil
   return P.command(action, ...)
 end
 local function change(key, value)
-  nextRead = 0
+  seen.tick = nil
   return P.set(key, value)
+end
+-- Clock reads. ui.Clock and ui.RedrawIn come together. A client with neither reads ui.GetTime, which draws the window
+-- on every refresh, as it did before they existed. Otherwise the window draws again only when RedrawIn asks for it.
+local function timed() return ui.Clock ~= nil and ui.RedrawIn ~= nil end
+local function clockNow()
+  if timed() then return ui.Clock() end
+  return ui.GetTime()
+end
+local function wakeIn(seconds)
+  if timed() then ui.RedrawIn(seconds) end
+end
+-- An animation's clock: it steps every 0.1 s, so a kept window is drawn between the steps.
+local function animClock()
+  wakeIn(0.1)
+  return clockNow()
+end
+-- A confirm that lapses after a few seconds. It asks for the draw that lapses it, so the window need not draw
+-- meanwhile.
+local function armedUntil(untilTime)
+  if not untilTime then return false end
+  local now = clockNow()
+  if now >= untilTime then return false end
+  wakeIn(untilTime - now)
+  return true
 end
 -- The script's state is refreshed while visible. Keep it in a field so minor collections can reclaim old snapshots.
 local latest = { st = {} }
@@ -181,7 +207,7 @@ end
 local function liveDot(cx, cy, s, live)
   local c = live and LIVE or C.faint
   if live then
-    local glow = 0.25 + 0.20 * math.sin(ui.GetTime() * 4)
+    local glow = 0.25 + 0.20 * math.sin(animClock() * 4)
     ui.DrawCircleFilled(cx, cy, 7 * s, c[1], c[2], c[3], glow)
   end
   ui.DrawCircleFilled(cx, cy, 3.5 * s, c[1], c[2], c[3], 1)
@@ -224,7 +250,6 @@ local cache
 local function reset()
   cache = { list = {}, rev = -1, at = -1, abilities = {}, diagnostics = {}, diagnosticAt = -1 }
   sel = { tab = "done", page = "fight", heal = "spells", charm = "history" }
-  nextRead = 0
 end
 
 local function openDetails(fightId, actor)
@@ -241,8 +266,7 @@ local ROW_H = 22
 
 -- The meter's height follows what it shows: no empty space under the bars, room for each new player. It eases to a
 -- new height (the bars are clipped to the panel meanwhile) instead of jumping.
-local shownH = nil
-local lastT = nil
+local ease = {} -- h: the height shown; t: the clock at the last step (nil at rest, so the next step starts from 0)
 
 local RATES_H = 28 -- the platinum and AA strip under the bars
 
@@ -254,13 +278,18 @@ end
 
 local function compactSize(s)
   local want = targetHeight()
+  if not ease.h then ease.h = want end
+  -- At rest (shown at its value) no clock is read; the easing reads it only while it is moving.
+  if ease.h == want then
+    ease.t = nil
+    return 300, want
+  end
   local t = ui.GetTime()
-  local dt = lastT and math.max(0, math.min(t - lastT, 0.1)) or 0
-  lastT = t
-  if not shownH then shownH = want end
-  shownH = shownH + (want - shownH) * math.min(1, dt * 12)
-  if math.abs(want - shownH) < 0.5 then shownH = want end
-  return 300, shownH
+  local dt = ease.t and math.max(0, math.min(t - ease.t, 0.1)) or 0
+  ease.t = t
+  ease.h = ease.h + (want - ease.h) * math.min(1, dt * 12)
+  if math.abs(want - ease.h) < 0.5 then ease.h = want end
+  return 300, ease.h
 end
 
 local VIEWS = {
@@ -1224,14 +1253,14 @@ local function fightPage(x, y, w, h, s)
     end
     local older = cache.older[hd.id]
     if older and older.login and hd.login then
-      local armed = cache.merge == hd.id and cache.with == older.id and ui.GetTime() < cache.untilTime
+      local armed = cache.merge == hd.id and cache.with == older.id and armedUntil(cache.untilTime)
       if action("##dpsmerge", armed and "Confirm" or "Merge", 72,
           "Join with the previous fight, including the gap\n" .. older.name .. DOT .. older.when) then
         if armed then
           command("merge", hd.id)
           cache.merge = nil
         else
-          cache.merge, cache.with, cache.untilTime = hd.id, older.id, ui.GetTime() + 5
+          cache.merge, cache.with, cache.untilTime = hd.id, older.id, clockNow() + 5
         end
       end
     end
@@ -1435,7 +1464,7 @@ local function settingsPage(x, y, w, h, s)
   row("Reset")
   if T.Button("##dpsresetrates", cx, yy, cx + 126 * s, yy + 24 * s, s, "Reset hourly rates",
       { tooltip = "Restart platinum and AA only" }) then command("reset_rates") end
-  local armed = cache.clearAt and ui.GetTime() < cache.clearAt
+  local armed = armedUntil(cache.clearAt)
   if T.Button("##dpsclear", cx + 136 * s, yy, cx + 278 * s, yy + 24 * s, s,
       armed and "Confirm clear" or "Clear history",
       { danger = true, tooltip = "Forget fights, charm history and support observations" }) then
@@ -1443,7 +1472,7 @@ local function settingsPage(x, y, w, h, s)
       command("clear")
       sel.fight, cache.clearAt, cache.charm, cache.support = nil, nil, nil, nil
     else
-      cache.clearAt = ui.GetTime() + 5
+      cache.clearAt = clockNow() + 5
     end
   end
   yy = yy + 34 * s
@@ -1460,11 +1489,12 @@ end
 
 local function capturePage(x, y, w, h, s)
   sectionHeader(x, y, w, s, "Capture")
-  local now = ui.GetTime()
+  local now = clockNow()
   if now - cache.diagnosticAt >= 0.5 then
     cache.diagnostics = P.diagnostics() or {}
     cache.diagnosticAt = now
   end
+  wakeIn(cache.diagnosticAt + 0.5 - now) -- draw again when the next poll is due
   local focus = latest.st.target and latest.st.target ~= "" and latest.st.target or "All targets"
   local info = "Since script start" .. DOT .. "Now counting " .. capturing() .. DOT .. focus
   T.Text(x, y + 34 * s, T.Fit(info, w, T.font.normal), C.text, T.font.normal)
@@ -1501,10 +1531,11 @@ end
 
 local function charmPage(x, y, w, h, s)
   sectionHeader(x, y, w, s, "Charm tracker")
-  local now = ui.GetTime()
+  local now = clockNow()
   if not cache.charm or now - cache.charmAt >= 0.5 then
     cache.charm, cache.charmAt = P.charm(), now
   end
+  wakeIn(cache.charmAt + 0.5 - now) -- draw again when the next poll is due
   local c = cache.charm
   if not c then return end
   local r = c.current
@@ -1579,7 +1610,7 @@ local function card(f, x0, y0, x1, y1, s, on)
     or fmt(f[stat.sum]) .. DOT .. dps(rate(f, stat.sum)) .. " " .. stat.unit
   T.Text(px, y0 + 26 * s, T.Fit(info, x1 - px - 62 * s, T.font.small), C.muted, T.font.small)
   if f.live then
-    local p = 0.6 + 0.4 * math.sin(ui.GetTime() * 4)
+    local p = 0.6 + 0.4 * math.sin(animClock() * 4)
     T.Text(x1 - 8 * s, y0 + 27 * s, "LIVE", { 0.40, 0.88, 0.55, 1 }, T.font.tiny, "right", p)
   elseif f.id > 0 then
     T.Text(x1 - 8 * s, y0 + 27 * s, f.ago, C.faint, T.font.tiny, "right")
@@ -1667,9 +1698,9 @@ local function summary(id, name)
 end
 
 local function refreshList()
-  local now = ui.GetTime()
+  if cache.groups and latest.st.list_rev == cache.rev then return end
+  local now = clockNow()
   if cache.groups then
-    if latest.st.list_rev == cache.rev then return end
     -- The compact window can select a new pull before the throttled sidebar has seen it.
     local id = latest.st.fight and latest.st.fight.id
     if now - cache.at < 0.25 and (not id or id <= 0 or cache.byId[id]) then return end
@@ -1768,32 +1799,39 @@ end
 -- The original registration and HUD key retain window visibility, position and scale across the rename.
 ui.window("DPS Meter", function()
   if not hs.InGame() then
-    P, cache, nextRead = nil, nil, 0
+    P, cache = nil, nil
+    seen.tick = nil
     return
   end
   if not P then
     P = hs.Plugin("dpsmeter")
     if not P then return end
-    -- The host creates a closure per plugin member lookup. Reuse both hot calls.
-    visible, state = P.visible, P.state
+    -- The host creates a closure per plugin member lookup. Reuse the hot calls.
+    visible, tick, state = P.visible, P.tick, P.state
   end
   local shown = visible and visible()
   if shown == false then
-    nextRead = 0
+    seen.tick = nil
     return
   end
-  local now = ui.GetTime()
-  if now >= nextRead or shown == nil then
+  -- visible and tick are kept, so at rest the window draws about ten times a second. The script is read when the
+  -- tick moves. An older script answers nil for tick: then the window counts the clock itself in 0.1 s steps, so
+  -- it is read at most ten times a second, as before.
+  local t = tick and tick()
+  if t == nil then t = math.floor(clockNow() * 10) end
+  if t ~= seen.tick or shown == nil then
+    seen.tick = t
     local data = state()
     if not data then
-      P, cache, nextRead = nil, nil, 0
+      P, cache = nil, nil
+      seen.tick = nil
       return
     end
     if not cache or data.epoch ~= cache.epoch then
       reset()
       cache.epoch = data.epoch
       sel.tab = STAT[data.settings.metric or "damage"].tab
-      shownH, lastT = nil, nil
+      ease.h, ease.t = nil, nil
     end
     if data.metric_serial and data.metric_serial ~= (cache.metricSerial or 0) then
       cache.metricSerial = data.metric_serial
@@ -1807,7 +1845,7 @@ ui.window("DPS Meter", function()
       sel.page = "settings"
       cache.settingsRequest = data.settings_request
     end
-    latest.st, nextRead = data, now + 0.1
+    latest.st = data
   end
   if latest.st.settings.charm_timer and latest.st.charm then hud.Window(nil, "Charm timer", timerOptions, timer) end
   if not latest.st.open and not latest.st.details_open then return end

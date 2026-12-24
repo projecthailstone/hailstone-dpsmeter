@@ -260,7 +260,13 @@ local function spark(f, n)
   return out
 end
 
-hs.ui_function("visible", function() return open or details_open or (S.charm_timer and C.active ~= nil) end)
+-- Kept 0.1 s: the window asks about ten times a second, as it did when it read the clock itself. A nil answer
+-- would draw the window on every refresh, so the answer is always a boolean.
+hs.ui_function("visible", function() return (open or details_open or (S.charm_timer and C.active ~= nil)) == true end,
+  { keep = 0.1 })
+-- The 0.1 s count the window reads the state by. It reads no clock itself, so at rest the window draws only when
+-- a kept answer is due.
+hs.ui_function("tick", function() return math.floor(mq.gettime() / 100) end, { keep = 0.1 })
 hs.ui_function("diagnostics", function() return counters.rows end)
 hs.ui_function("charm", function() return charm.summary(C, mq.gettime()) end)
 hs.ui_function("support", function(id)
@@ -294,7 +300,7 @@ hs.ui_function("state", function()
   end
   cached.state = out
   return out
-end)
+end, { keep = 0.1 })
 
 hs.ui_function("list", function()
   local out = {}

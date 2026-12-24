@@ -1,7 +1,7 @@
 -- Drive the real event registration, command bind, settings, timer and UI functions offline.
 local function constant(v) return function() return v end end
 local function host(files, old)
-  local h = { now = 0, ui = {}, files = files or {}, messages = {}, queue = {}, char = "Aria", zone = 1 }
+  local h = { now = 0, ui = {}, keeps = {}, files = files or {}, messages = {}, queue = {}, char = "Aria", zone = 1 }
   local group = { Members = constant(1), Member = function() return { Name = constant("Friend") } end }
   local mq = {
     gettime = function() return h.now end, delay = coroutine.yield,
@@ -36,7 +36,10 @@ local function host(files, old)
       return { name = h.char, zone_id = h.zone, target_id = h.target, spawn_id = 1, pet_id = h.pet }
     end,
     spawns = constant(spawns), spawn = function(i) return spawns[i] end,
-    ui_function = function(name, fn) h.ui[name] = fn end,
+    ui_function = function(name, fn, opts)
+      h.ui[name] = fn
+      h.keeps[name] = opts and opts.keep
+    end,
     chat = function(line) h.messages[#h.messages + 1] = line end, menu = function() end,
   }
   if not old then
@@ -399,4 +402,15 @@ case("script: a packet names the player's kick, and nothing changes without one"
   local old = host(nil, true)
   old.step(50, "You kick A wisp for 40 points of damage.")
   eq(old.ui.abilities(old.ui.state().fight.id, "Aria")[1].name, "Kick", "no packet permission, no change")
+end)
+
+case("script: the window's answers are kept, and the tick counts 0.1 s", function()
+  local h = host()
+  eq(h.keeps.visible, 0.1, "visible is kept 0.1 s")
+  eq(h.keeps.tick, 0.1, "tick is kept 0.1 s")
+  eq(h.keeps.state, 0.1, "state is kept 0.1 s")
+  check(h.keeps.list == nil and h.keeps.command == nil and h.keeps.set == nil, "lists and actions are not kept")
+  check(type(h.ui.visible()) == "boolean", "visible answers a boolean, never nil (nil would draw every refresh)")
+  h.now = 1234
+  eq(h.ui.tick(), 12, "tick is the 0.1 s count")
 end)
