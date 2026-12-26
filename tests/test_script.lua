@@ -414,3 +414,5 @@ case("script: the window's answers are kept, and the tick counts 0.1 s", functio
   h.now = 1234
   eq(h.ui.tick(), 12, "tick is the 0.1 s count")
 end)
+
+return host

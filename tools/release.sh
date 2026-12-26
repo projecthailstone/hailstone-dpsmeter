@@ -15,7 +15,7 @@ set -euo pipefail
 NAME=dpsmeter
 CAPS=read,commands,events,ui # README "For server owners"
 RELEASE_REPO=projecthailstone/hailstone-dpsmeter
-DESCRIPTION="Combat Meter tracks damage, healing, death recaps, effect uptime and charm duration."
+DESCRIPTION="Combat Meter tracks damage, healing, deaths, effects and charm. Save fights, compare pulls and export reports."
 AUTHOR="Project Hailstone"
 MIN_CLIENT=0.7.2-beta # the UI files call the client's API as hs, a global since 0.7.2-beta
 
@@ -38,10 +38,15 @@ if [ -n "$(git -C "$here" status --porcelain)" ]; then
 fi
 
 (cd "$here" && lua5.5 tests/run.lua)
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][a-zA-Z0-9.-]+)?$ ]] || { echo "Invalid version" >&2; exit 1; }
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+cp -R "$here/dpsmeter" "$stage/dpsmeter"
+printf 'return "v%s"\n' "$version" > "$stage/dpsmeter/lib/version.lua"
 rm -rf "$out"
 python3 "$client/tools/make_addon.py" --name "$NAME" --kind script --version "$version" --caps "$CAPS" \
     --required-tlos EverQuest,Me,Group,Zone --suggested-tlos Pet,Target \
-    --dir "$here/dpsmeter" --author "$AUTHOR" --description "$DESCRIPTION" --min-client "$MIN_CLIENT" \
+    --dir "$stage/dpsmeter" --author "$AUTHOR" --description "$DESCRIPTION" --min-client "$MIN_CLIENT" \
     --notes "https://github.com/$RELEASE_REPO/releases/tag/$tag" --out "$out"
 "$sign" sign "$key" "$out/hailstone-addon.txt"
 "$sign" verify "$("$sign" public "$key")" "$out/hailstone-addon.txt"
