@@ -114,7 +114,9 @@ case("compare: report, CSV and plain text share aliases, reject unsafe spreadshe
   local writer = { _write_config = function(path, contents) files[path] = contents end }
   eq(report.export_compare(writer, "c.csv", c), true)
   eq(report.export_text(writer, "c.txt", p), true)
-  eq(files["c.csv"], csv) check(files["c.txt"]:find(c.actor_label, 1, true))
+  eq(files["c.csv"], nil) eq(files["c.txt"], nil)
+  eq(files["dpsmeter/anonymous_comparison.csv"], csv)
+  check(files["dpsmeter/anonymous_comparison.txt"]:find(c.actor_label, 1, true))
   eq(report.show_compare({ chat_group = function(title, lines)
     eq(title, p.title) eq(table.concat(lines, "\n"), preview) return true
   end }, c), true)

@@ -115,13 +115,18 @@ local function selectMetric(rows)
   end)
 end
 
+local function fightKey(id)
+  if not id then return "" end
+  return (id >= 1000000000 and "S" .. (id - 1000000000) or "#" .. id) .. "   "
+end
+
 local function library(rows)
   local list, lib = P.list() or {}, P.library() or {}
   if nav.first then
     row(rows, "Comparing to " .. nav.first.label, "Clear first choice", function() nav.first = nil page("library") end)
   end
   local function fight(f, saved)
-    local label = (saved and "Saved   " .. f.label or "#" .. f.id .. "   " .. f.name)
+    local label = fightKey(f.id) .. (saved and f.label or f.name)
     if f.live then label = label .. "   ·   Live" end
     local value = (f.date or f.when or "") .. "   ·   " .. number(f.duration) .. "s"
     row(rows, label, value, function()
@@ -162,8 +167,8 @@ end
 local function comparison(rows)
   local cmp = complete(P.comparison())
   if not cmp then row(rows, "Select two finished fights in Saved and recent") return end
-  row(rows, "A   " .. cmp.a.name, ("%.1fs   ·   %.1f DPS"):format(cmp.a.duration, cmp.a.dps))
-  row(rows, "B   " .. cmp.b.name, ("%.1fs   ·   %.1f DPS"):format(cmp.b.duration, cmp.b.dps))
+  row(rows, "A   " .. fightKey(cmp.a.id) .. cmp.a.name, ("%.1fs   ·   %.1f DPS"):format(cmp.a.duration, cmp.a.dps))
+  row(rows, "B   " .. fightKey(cmp.b.id) .. cmp.b.name, ("%.1fs   ·   %.1f DPS"):format(cmp.b.duration, cmp.b.dps))
   row(rows, "Local comparison report", "B minus A", function() request("compare_report", {}) end)
   row(rows, "Save comparison text", "Local file", function() request("compare_text", {}) end)
   row(rows, "Save comparison CSV", "Local file", function() request("compare_csv", {}) end)

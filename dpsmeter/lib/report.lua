@@ -537,36 +537,39 @@ function report.compare_preview(c)
   breakdown(c.heals, "hps", "Healing spells")
   breakdown(c.received, "hps", "Healing received")
   breakdown(c.taken, "dtps", "Damage taken · actual victim")
-  return { title = "Combat Meter · Comparing A to B (B minus A)", lines = lines, count = #c.rows, anonymous = c.anonymous }
+  return { title = "Combat Meter · Comparing A to B (B minus A)", lines = lines, count = #c.rows,
+    anonymous = c.anonymous, comparison = true }
 end
 
 function report.show_compare(hs, c)
   return show(hs, report.compare_preview(c))
 end
 
-local function save(mq, path, anonymous, contents, why)
+-- Anonymous exports must never pass a character or server name to the writer, even on failure.
+local function save(mq, path, anonymous_file, contents, why)
   if not contents then return false, why end
   if #contents > LIMIT then return false, TOO_LARGE end
   if type(mq._write_config) ~= "function" then return false, "This client has no report writer." end
+  if anonymous_file then path = "dpsmeter/anonymous_" .. anonymous_file end
   local ok, result = pcall(mq._write_config, path, contents)
-  if anonymous and not ok then return false, "Could not save anonymous report." end
+  if anonymous_file and not ok then return false, "Could not save anonymous report." end
   if not ok then return false, "Could not save report (" .. tostring(result) .. ")" end
   if result == false then return false, "Could not save report." end
-  if anonymous then return true, "Saved anonymous report under scripts/config/dpsmeter/." end
   return true, "Saved " .. path .. " under scripts/config/dpsmeter/."
 end
 
 function report.export(mq, path, f, head, opts)
-  return save(mq, path, opts and opts.anonymous, report.csv(f, head, opts))
+  return save(mq, path, opts and opts.anonymous and "report.csv", report.csv(f, head, opts))
 end
 
 function report.export_compare(mq, path, c)
-  return save(mq, path, c.anonymous, report.compare_csv(c))
+  return save(mq, path, c.anonymous and "comparison.csv", report.compare_csv(c))
 end
 
 function report.export_text(mq, path, preview, err)
   if not preview then return false, err end
-  return save(mq, path, preview.anonymous, preview.title .. "\r\n" .. table.concat(preview.lines, "\r\n") .. "\r\n")
+  local file = preview.anonymous and (preview.comparison and "comparison.txt" or "report.txt")
+  return save(mq, path, file, preview.title .. "\r\n" .. table.concat(preview.lines, "\r\n") .. "\r\n")
 end
 
 return report

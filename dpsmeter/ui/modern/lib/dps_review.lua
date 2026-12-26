@@ -47,7 +47,6 @@ local function library(v)
   local list = data.entries or {}
   v.label(0, "Fight library   ·   " .. #list .. " saved", v.C.text, true)
   if data.error then v.label(30, data.error, v.C.gold) return end
-  local n = #(a.ids or {})
   local rows, available = {}, {}
   local function add(f)
     if f.live then return end
@@ -56,11 +55,16 @@ local function library(v)
     if a.search == "" or table.concat({ key(f.id), f.label or "", f.name or "", f.zone or "", f.date or "", f.scope or "" },
         " "):lower():find(a.search:lower(), 1, true) then rows[#rows + 1] = f end
   end
-  if v.button("saved", 0, 34, 116, a.saved and "Saved only" or "All finished", a.saved) then a.saved = not a.saved end
-  a.search = v.input("find", 125, 34, v.w - 125, a.search)
+  if v.button("all", 0, 34, 108, "All finished", not a.saved) then a.saved = false end
+  if v.button("saved", 114, 34, 112, "Saved only", a.saved) then
+    a.saved = true
+    for i = #a.ids, 1, -1 do if a.ids[i] < BASE then table.remove(a.ids, i) end end
+    a.name, a.forget = "", nil
+  end
+  a.search = v.input("find", 236, 34, v.w - 236, a.search)
   for _, f in ipairs(list) do add(f) end
   for _, f in ipairs(v.cache.list) do add(f) end
-  for i = n, 1, -1 do if not available[a.ids[i]] then table.remove(a.ids, i) end end
+  for i = #a.ids, 1, -1 do if not available[a.ids[i]] then table.remove(a.ids, i) end end
   local function position(id)
     for i, k in ipairs(a.ids) do if k == id then return i end end
   end
@@ -70,13 +74,6 @@ local function library(v)
     elseif #a.ids < 12 then a.ids[#a.ids + 1] = r.id end
     a.name, a.forget = "", nil
   end
-  n = #a.ids
-  local chosen, secs = {}, 0
-  for i, id in ipairs(a.ids) do
-    chosen[i], secs = key(id), secs + available[id].duration
-  end
-  v.label(66, n == 0 and "Search by name, date or zone. Click one row to inspect, two to compare or up to 12 to combine."
-    or table.concat(chosen, " + ") .. "   ·   " .. v.clock(secs) .. " fighting, gaps excluded", v.C.muted)
   v.table("library", 92, v.h - 198, rows, {
     { "Pick", 44, nil, function(r) return position(r.id) or "-", v.C.accent end },
     { "ID", 53, nil, function(r) return key(r.id) end },
@@ -91,16 +88,36 @@ local function library(v)
         "  " .. (r.date or "") .. (r.graph_omitted and "\nGraph unavailable" or "") ..
         (r.evidence_omitted and "\nLimited breakdown" or "")
     end })
-  local y, id = v.h - 94, a.ids[1]
+  -- The table can change the selection in this draw, including removing the last row.
+  local y, n = v.h - 94, #a.ids
+  if v.button("unpick", 302, y, 100, "Clear picks", false, n > 0) then
+    a.ids, a.name, a.forget, n = {}, "", nil, 0
+  end
+  local chosen, secs = {}, 0
+  for i, selected in ipairs(a.ids) do
+    chosen[i], secs = key(selected), secs + available[selected].duration
+  end
+  local summary = "Search by name, date or zone. Select one fight to inspect or two to compare."
+  if n == 1 then
+    local f = available[a.ids[1]]
+    summary = chosen[1] .. "   ·   " .. (f.label or f.name) .. "   ·   Pick another fight to compare"
+  elseif n == 2 then
+    summary = "A   " .. chosen[1] .. "     B   " .. chosen[2] .. "   ·   Compare B minus A   ·   Combine " ..
+      v.clock(secs) .. " without gaps"
+  elseif n > 2 then
+    summary = table.concat(chosen, " + ") .. "   ·   " .. v.clock(secs) .. " fighting, gaps excluded"
+  end
+  v.label(66, summary, v.C.muted)
+  local id = a.ids[1]
   if v.button("inspect", 0, y, 86, "Inspect", false, n == 1) then v.send("recall", { id = id }) end
   if v.button("compare", 94, y, 96, "Compare", false, n == 2) then
     v.send("compare", { ids = a.ids, metric = v.metric, anonymous = a.prefs.anonymous })
   end
   if v.button("combine", 198, y, 96, "Combine", false, n >= 2) then v.send("combine", { ids = a.ids }) end
-  if v.button("unpick", 302, y, 100, "Clear picks", false, n > 0) then a.ids, a.name, a.forget = {}, "", nil end
   if v.button("last", v.w - 140, y, 140, "Last comparison", false, v.st.has_comparison) then sel.page = "compare" end
   if n ~= 1 then
-    v.label(y + 45, "Saved fights survive restarts and Clear history. Select one finished fight to save or rename it.")
+    v.label(y + 45, n == 0 and "Saved fights survive restarts and Clear history. Select one to rename or remove it."
+      or "Combine up to 12 fights. The originals stay in the library.")
     return
   end
   local saved = id >= BASE
@@ -179,7 +196,8 @@ local function reports(v)
   v.table("preview", 191, v.h - 225, p and a.lines or {}, {
     { "Report preview", 0, nil, function(r) return r.line end },
   }, { tip = function(r) return r.line end })
-  v.label(v.h - 24, "Local only. Saving replaces the previous report of this type. Live totals update at export.")
+  v.label(v.h - 24, prefs.anonymous and "Anonymous files are shared across characters. Saving replaces the last anonymous report of this type."
+    or "Local only. Saving replaces the previous report of this type. Live totals update at export.")
 end
 
 local function analysis(v)

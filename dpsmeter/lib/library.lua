@@ -65,6 +65,22 @@ local function file(lib, slot)
   return lib.prefix .. "_" .. slot .. ".lua"
 end
 
+-- A failed removal or rollback can leave data behind in a slot the index calls free.
+-- Only an absent file or our exact removal marker is safe to reuse.
+local function free_slot(lib)
+  local used = {}
+  for _, row in ipairs(lib.entries) do used[row.slot] = true end
+  for slot = 1, library.MAX do
+    if not used[slot] then
+      local ok, record = pcall(read, lib, file(lib, slot))
+      if ok and (record == nil or (type(record) == "table" and record.id == 1
+          and next(record) == "id" and next(record, "id") == nil)) then
+        return slot
+      end
+    end
+  end
+end
+
 local function publish(lib, entries, serial)
   local ok, err = pcall(lib.write, lib.path, { version = 1, next = serial, entries = entries })
   if not ok then return nil, "Could not save fight index (" .. tostring(err) .. ")." end
@@ -83,17 +99,10 @@ function library.save(lib, f, label)
   if not label then return nil, "Give this fight a name of 1 to 80 bytes." end
   local data, err = history.snapshot(f)
   if not data then return nil, err end
-  local used = {}
-  for _, row in ipairs(lib.entries) do used[row.slot] = true end
-  local slot = 1
-  while used[slot] do slot = slot + 1 end
+  local slot = free_slot(lib)
+  if not slot then return nil, "No safe slot available. Check unindexed or unreadable saved fights." end
   local id = library.BASE + lib.next
   local path = file(lib, slot)
-  local ok, record = pcall(read, lib, path)
-  -- An absent index must not silently overwrite the first saved pull.
-  if not ok or record and (type(record) ~= "table" or record.id ~= 1 or record.data ~= nil) then
-    return nil, "Unindexed saved fight found. Check the saved fight index before writing."
-  end
   local wrote, why = pcall(lib.write, path, { id = id, data = data })
   if not wrote then return nil, "Could not save fight (" .. tostring(why) .. ")." end
   local entry = { id = id, slot = slot, label = label, name = f.name or "Fight", scope = f.scope or "legacy",

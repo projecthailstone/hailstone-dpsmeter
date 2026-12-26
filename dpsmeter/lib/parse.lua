@@ -1,4 +1,4 @@
--- One chat line as a combat event, or nil. Pure: no game state, so it is tested with plain Lua.
+-- One chat line as a combat event, or nil. An optional roster lookup disambiguates names in spell reports.
 --
 -- Hailstone forwards full combat sentences to chat hooks before applying display modes.
 -- Templates, by eqstr id (the server's zone/string_ids.h names):
@@ -76,31 +76,74 @@ local function num(s)
   if n and n >= 0 and n <= 9007199254740991 then return n end
 end
 
--- A chat hook has no message colour. Reject speaker prefixes and malformed
--- actor names as game::spell_text_hit_report does, after extracting pet owners.
+-- A chat hook has no message colour. Check for a speaker on the source side
+-- of a spell report. NPC titles such as "Tris, the Hunter" can occur on either side.
 local function speech(s)
   return s:find(" says", 1, true) or s:find(" tells", 1, true) or s:find(" shouts", 1, true)
     or s:find(" auctions", 1, true) or s:find(" whispers", 1, true)
 end
 
 local function combat_name(s)
-  return s and s ~= "" and not s:find('[,":%c]') and not s:find("^ ") and not s:find(" $") and
-    not speech(s) and not s:find(" hit ", 1, true)
+  return s and s ~= "" and not s:find('[":%c]') and not s:find("^[ ,]") and not s:find("[ ,]$") and
+    not s:find(",[^ ]")
+end
+
+local function heal_name(s)
+  return combat_name(s) and not speech(s) and not s:find(" hit ", 1, true)
 end
 
 local function valid_label(label)
   return #label > 2 and label:sub(2, 2) ~= " " and label:sub(-2, -2) ~= " " and not label:find("%c")
 end
 
--- Triune adds an owner to pet sources and a spell name after the stock damage sentence.
-local function spell(s, t, n, ability)
+local function spell_pair(s, t, classify)
   local pet, owner = s:match("^(.+) %(Owner: (.+)%)$")
   if not combat_name(pet or s) or not combat_name(t) or (owner and not combat_name(owner)) then return end
+  if speech(s) then
+    -- An NPC can itself have a speech verb in its title. Require the whole prefix to match its spawn.
+    local npc = classify and classify(s)
+    if not npc or npc.side ~= "enemy" or npc.name ~= s then return end
+  end
+  return who(pet or s), who(t), owner and who(owner)
+end
+
+local function known(entry)
+  return entry and (entry.side ~= "other" or entry.reason == "scope")
+end
+
+-- "hit" can also be part of a name. Without a roster, use the same first
+-- verb convention as melee unless the last target explicitly names the player.
+local function spell_actors(s, t, classify)
+  local at = t:find(" hit ", 1, true)
+  if not at then return spell_pair(s, t, classify) end
+  if not classify then
+    local rest, target = t:match("^(.+) hit (.+)$")
+    if rest and who(target) == parse.ME then return spell_pair(s .. " hit " .. rest, target) end
+    return spell_pair(s, t)
+  end
+  local src, dst, owner
+  -- Bound roster lookups on malformed lines. Never choose between two valid pairs.
+  for _ = 1, 8 do
+    local a, b, o = spell_pair(s, t, classify)
+    if a and known(classify(o or a)) and known(classify(b)) then
+      if src then return end
+      src, dst, owner = a, b, o
+    end
+    if not at then return src, dst, owner end
+    s, t = s .. " hit " .. t:sub(1, at - 1), t:sub(at + 5)
+    at = t:find(" hit ", 1, true)
+  end
+end
+
+-- Triune adds an owner to pet sources and a spell name after the stock damage sentence.
+local function spell(s, t, n, ability, classify)
+  local src, dst, owner = spell_actors(s, t, classify)
+  if not src then return end
   if ability then
     if not valid_label(ability) then return end
     ability = ability:sub(2, -2)
   end
-  return { kind = "spell", src = who(pet or s), owner = owner and who(owner), dst = who(t),
+  return { kind = "spell", src = src, owner = owner, dst = dst,
     amount = num(n), ability = ability or "Spells" }
 end
 
@@ -120,12 +163,12 @@ end
 
 local function heal(src, dst, n, ability, hot)
   local amount = num(n)
-  if not amount or not combat_name(dst) then return end
+  if not amount or not heal_name(dst) then return end
   local caster, owner
   if src then
     caster, owner = src:match("^(.+) %(Owner: (.+)%)$")
     caster = caster or src
-    if not combat_name(caster) or (owner and not combat_name(owner)) then return end
+    if not heal_name(caster) or (owner and not heal_name(owner)) then return end
     caster = who(caster)
     if dst == "himself" or dst == "herself" or dst == "itself" then dst = caster end
   end
@@ -152,7 +195,7 @@ local function parse_heal(text)
   text = text:gsub(" of damage%.$", ".")
   local pair, points = text:match("^(.+) for ([%d,]+) points?%.$")
   if not pair then return end
-  if pair == "You have been healed" or (pair:find(" You have been healed$") and combat_name(pair)) then
+  if pair == "You have been healed" or (pair:find(" You have been healed$") and heal_name(pair)) then
     return heal(nil, "you", points, spell_name)
   end
   local s, t = pair:match("^(.+) has healed (.+)$")
@@ -202,8 +245,8 @@ local HITS = {
   { "^(.+) for ([%d,]+) points? of damage%. %((.+)%)$", melee },
 }
 local SPELLS = {
-  { "^(.+) hit (.+) for ([%d,]+) points? of non%-melee damage%. (%b())$", spell },
-  { "^(.+) hit (.+) for ([%d,]+) points? of non%-melee damage%.$", spell },
+  { "^(.-) hit (.+) for ([%d,]+) points? of non%-melee damage%. (%b())$", spell },
+  { "^(.-) hit (.+) for ([%d,]+) points? of non%-melee damage%.$", spell },
 }
 -- Triune and NMS add the spell name after a blast's amount: "You deliver a critical blast! (3514) (Lava Bolt)".
 local function blast(src, n, rest)
@@ -225,7 +268,7 @@ local CRITS = {
     return { kind = "crit", src = parse.ME, what = "heal", amount = num(n) }
   end },
   { "^(.+) performs an exceptional heal! %(([%d,]+)%)$", function(s, n)
-    if combat_name(s) then return { kind = "crit", src = who(s), what = "heal", amount = num(n) } end
+    if heal_name(s) then return { kind = "crit", src = who(s), what = "heal", amount = num(n) } end
   end },
   { "^You deliver a critical blast! %(([%d,]+)%)(.*)$", function(n, rest) return blast(parse.ME, n, rest) end },
   { "^(.+) delivers a critical blast! %(([%d,]+)%)(.*)$", function(s, n, rest) return blast(who(s), n, rest) end },
@@ -271,7 +314,7 @@ local function rules(text)
   return NOTICES
 end
 
-function parse.line(text)
+function parse.line(text, classify)
   if type(text) ~= "string" or text == "" then return nil end
   if text:find(" healed ", 1, true) and (text:find(" has healed ", 1, true) or
       text:find(" have healed ", 1, true) or text:find(" been healed ", 1, true) or
@@ -283,7 +326,7 @@ function parse.line(text)
   for _, r in ipairs(rules(text)) do
     local a, b, c, d = text:match(r[1])
     if a then
-      local ev = r[2](a, b, c, d)
+      local ev = r[2](a, b, c, d, classify)
       if ev and (ev.amount or ev.kind == "death" or ev.kind == "miss" or ev.kind == "resist" or
           ev.kind == "noface") then return ev end
       break

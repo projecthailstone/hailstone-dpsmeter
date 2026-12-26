@@ -177,13 +177,65 @@ case("parse: incoming spells without caster, rampage variants and personal resis
   eq(parse.line("A rat tells you, 'You have taken 35 points of damage.'"), nil)
 end)
 
-case("parse: full spell reports require a single actor pair and balanced spell labels", function()
+case("parse: non-melee hits preserve commas, chat verbs and attack verbs in names", function()
+  local e = ev("Bob hit Tris, the Hunter for 500 points of non-melee damage. (Ice Comet)")
+  eq(e.kind, "spell") eq(e.src, "Bob") eq(e.dst, "Tris, the Hunter")
+  eq(e.amount, 500) eq(e.ability, "Ice Comet")
+  e = ev("Tris, the Hunter hit YOU for 101 points of non-melee damage.")
+  eq(e.src, "Tris, the Hunter") eq(e.dst, ME) eq(e.amount, 101)
+  e = ev("Bob hit the one who says no for 50 points of non-melee damage.")
+  eq(e.dst, "the one who says no")
+  e = ev("Bob hit a hit squad leader for 50 points of non-melee damage.")
+  eq(e.src, "Bob") eq(e.dst, "a hit squad leader")
+  e = ev("a hit squad leader hit YOU for 50 points of non-melee damage.")
+  eq(e.src, "a hit squad leader") eq(e.dst, ME)
+  e = ev("Frost, the Swift (Owner: Bob) hit Tris, the Hunter for 50 points of non-melee damage. (Frost)")
+  eq(e.src, "Frost, the Swift") eq(e.owner, "Bob") eq(e.dst, "Tris, the Hunter")
+end)
+
+case("parse: a second hit delimiter requires a unique roster match when available", function()
+  local names = { Bob = "friend", [ME] = "me", ["a hit squad leader"] = "enemy", ["the one who says no"] = "enemy" }
+  local calls = 0
+  local function classify(name)
+    calls = calls + 1
+    if names[name] then return { name = name, side = names[name] } end
+    return { side = "other", reason = "unknown" }
+  end
+  local function report(pair)
+    return parse.line(pair .. " for 50 points of non-melee damage. (Ice Comet)", classify)
+  end
+  eq(report("Bob hit Tris, the Hunter").dst, "Tris, the Hunter")
+  eq(calls, 0)
+  eq(report("the one who says no hit YOU").src, "the one who says no")
+  eq(report("the one who says no tells you, Bob hit YOU"), nil)
+  local e = report("Bob hit a hit squad leader")
+  eq(e.src, "Bob") eq(e.dst, "a hit squad leader")
+  e = report("a hit squad leader hit YOU")
+  eq(e.src, "a hit squad leader") eq(e.dst, ME)
+  e = report("a hit squad leader hit Bob")
+  eq(e.src, "a hit squad leader") eq(e.dst, "Bob")
+  e = report("Frost (Owner: Bob) hit a hit squad leader")
+  eq(e.src, "Frost") eq(e.owner, "Bob") eq(e.dst, "a hit squad leader")
+  eq(report("Wizard hit Someone hit Boss"), nil, "no recognized split")
+  names["Bob hit a"], names["squad leader"] = "friend", "enemy"
+  eq(report("Bob hit a hit squad leader"), nil, "two recognized splits")
+  eq(report("Wizard says, Bob hit a hit squad leader"), nil)
+  calls = 0
+  eq(report(("Unknown hit "):rep(100) .. "Boss"), nil)
+  check(calls <= 8, "bounded roster lookups on malformed input")
+end)
+
+case("parse: full spell reports reject speech, malformed names and unbalanced labels", function()
   local e = ev("A guard hit the knight for 1 point of non-melee damage. (Frost (Rank II))")
   eq(e.ability, "Frost (Rank II)") eq(e.amount, 1)
   for _, line in ipairs({
     "A guard says, Wizard hit Mage for 50 points of non-melee damage.",
     "Wizard tells you Mage hit Boss for 50 points of non-melee damage.",
-    "Wizard hit Someone hit Boss for 50 points of non-melee damage.",
+    "Wizard tells you, Bob hit Tris, the Hunter for 50 points of non-melee damage. (Ice Comet)",
+    "Wizard hit Boss, for 50 points of non-melee damage.",
+    "Wizard hit Boss,Other for 50 points of non-melee damage.",
+    "Wizard hit Boss:Other for 50 points of non-melee damage.",
+    "Wizard hit Boss\tOther for 50 points of non-melee damage.",
     "Wizard hit Boss  for 50 points of non-melee damage.",
     "Wizard hit Boss for 50 points of non-melee damage. (Frost (Rank II)",
     "Wizard hit Boss for 50 points of non-melee damage. ( Frost)",

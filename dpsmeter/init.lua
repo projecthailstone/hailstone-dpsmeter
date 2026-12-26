@@ -573,6 +573,7 @@ hs.ui_function("set", set)
 hs.ui_function("command", command)
 hs.menu("Combat Meter", "/dps show")
 hs.menu("Combat Meter details", "/dps details")
+hs.menu("Combat Meter saved fights", "/dps library")
 
 mq.bind('/dps', function(a, arg, ...)
   a = (a or ""):lower()
@@ -651,7 +652,7 @@ end
 mq.event('dpsmeter', '#*#', function(line)
   if rates.line(R, line) then return end
   if support.line(U, line, F.current) then F.rev = F.rev + 1 end
-  local ev, problem = parse.line(line)
+  local ev, problem = parse.line(line, ctx.classify)
   if not ev then
     if problem then
       capture.record(counters, nil, false, problem)

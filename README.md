@@ -78,13 +78,18 @@ Each fight shows its number beside the scope. Use this number for the optional c
 
 ## Save, recall and compare
 
+Open **Plugins > Combat Meter saved fights**, choose **Library & compare** in Details, or type
+`/dps library`. The number on the library button counts long-term saves. The sidebar's **recent on disk**
+count belongs to rolling history. Switch between **Saved only** and **All finished** to include recent pulls.
+
 1. End a pull and press **Save**. For a custom label, open **Library & compare**, select one finished
    fight, enter a label (up to 80 UTF-8 bytes) and press **Save fight**. The command
    `/dps save 12 First attempt` saves recent fight 12. The confirmation gives it an independent ID such as **S1**.
 2. Search the library by ID, encounter, label, date, zone or scope. Select **Inspect** or type
    `/dps recall S1` after a restart. A saved fight keeps the available details at save time. It does
    not count again toward Login or History. Rename it in the library or confirm **Remove** to free its slot.
-3. Pick two rows in order and choose **Compare**, for example `/dps compare S1 27`. A is the baseline.
+3. Pick two rows in order and choose **Compare**, for example `/dps compare S1 S2`. A is the baseline.
+   You can also compare a saved pull to a recent one with `/dps compare S1 27`.
    A positive change means B had more. Each rate uses that pull's own duration. Check the warnings about
    scope, focus, pet credit and incomplete data before interpreting changes. Select a player for ability,
    healing, received and incoming breakdowns. A missing side is distinguished from a measured zero.
@@ -97,7 +102,8 @@ Back up the entire directory together, including the `saved_*.lua` index and rec
 server and character. There are up to 128 slots per character, subject to the host's shared quota of
 64 MiB or 1,000 files across this script's characters. A single file can hold 8 MiB. Selecting several
 saved fights is limited to 16 MiB of serialized data. A failed save is reported. A missing or damaged
-record can be removed separately. A damaged index disables library writes until restored.
+record can be removed separately. If a failed write or removal leaves an unindexed file, the library
+leaves it untouched and tries the next available slot. A damaged index disables library writes until restored.
 
 ## Reports
 
@@ -109,8 +115,10 @@ The slash commands use the meter metric and named output. Local chat never sends
 
 Text and CSV saves replace the previous file of that type under `scripts/config/dpsmeter/dpsmeter/`.
 Look for `<server>_<character>_report.txt`, `_report.csv`, `_comparison.txt` and `_comparison.csv`.
-Anonymous output substitutes aliases for known participants and omits private saved labels. Filenames
-still identify the character. Check the contents and rename files before sharing. Raw chat is excluded.
+Anonymous output substitutes aliases for known participants, omits private saved labels and uses
+`anonymous_report.txt`, `anonymous_report.csv`, `anonymous_comparison.txt` or `anonymous_comparison.csv`.
+These four files are shared across characters and servers. Copy a file before saving another anonymous
+export of the same type. Named exports stay separate. Check the contents before sharing. Raw chat is excluded.
 
 The CSV includes actor ranks, timing, ability and healing breakdowns, attackers, avoided swings,
 specials, source and target links, deaths, effect coverage, casts, capture diagnostics and data availability.
@@ -242,15 +250,20 @@ corrections and library management.
 
 Settings, fights and completed charms are kept per server and character under `scripts/config/dpsmeter/`. Previous settings
 and fights load automatically. Old fights have no recorded scope and their unpaired crit notices stay separate.
-**Back up your history before upgrading if you may downgrade.** Older versions cannot read the new compact
-fight records. Finished fights share up to five million graph samples. Dense records reduce the graph
+
+**Before downgrading, back up the whole configuration directory.** When recent history spills into
+extra files, an older Combat Meter without multi-file support shows only the newest fights in the first
+`_fights.lua` file. Saving in that version can lose the references to the other files. Versions predating
+compact fight records cannot read them at all.
+
+Finished fights share up to five million graph samples. Dense records reduce the graph
 budget. A fight keeps up to 1,536 distinct outgoing links and 1,536 incoming links, 256 cast starts
 and counts for 128 spell names. The history budget for these extra records is 32,768 rows. Totals
 continue when a breakdown fills, and partial or unavailable detail is marked. The oldest graphs go first, with
 totals and recaps retained. Merging with a fight whose graph was omitted keeps the combined totals and leaves
 the graph blank. When the first file fills, recent history can use up to three extra 8 MiB files.
 If that space or the shared quota runs out, the meter falls back to a smaller history and warns you.
-Older clients only see the first file. Save important pulls individually while their detail is available. The details window
+Save important pulls individually while their detail is available. The details window
 shows the saved count and warns if space runs out. End a fight before stopping the script and let the save finish.
 
 ## Commands

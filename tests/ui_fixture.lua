@@ -175,9 +175,10 @@ local function fixture(oldScript, oldUi, bridge)
       return { { name = "Outside scope", count = 1, damage = 45 } }
     end,
   }
-  ui.InputText = function(_, old)
+  ui.InputText = function(id, old)
+    if calls.inputId and calls.inputId ~= id then return old end
     local v = calls.input or old
-    calls.input = nil
+    calls.input, calls.inputId = nil, nil
     return v
   end
   local env = setmetatable({

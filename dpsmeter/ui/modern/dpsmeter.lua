@@ -2120,7 +2120,7 @@ end
 local function sidebar(x, y, w, h, s)
   ui.DrawRectFilled(x, y, x + w, y + h, C.inset[1], C.inset[2], C.inset[3], C.inset[4] * 0.6, 8 * s)
   T.Text(x + 12 * s, y + 9 * s, "FIGHTS", C.faint, T.font.tiny)
-  T.Text(x + w - 12 * s, y + 9 * s, tostring(latest.st.saved or 0) .. " saved", C.faint, T.font.tiny, "right")
+  T.Text(x + w - 12 * s, y + 9 * s, tostring(latest.st.saved or 0) .. " recent on disk", C.faint, T.font.tiny, "right")
   local cardH = 46 * s
   local yy = y + 26 * s
   for id = -1, 0 do
@@ -2170,8 +2170,10 @@ local function sidebar(x, y, w, h, s)
   end
   if T.Button("##dpscharm", mid + 3 * s, fy + 56 * s, x + w - 8 * s, fy + 83 * s, s, "Charm",
       { primary = sel.page == "charm" }) then sel.page = "charm" end
-  if T.Button("##dpslibrary", x + 8 * s, fy + 88 * s, x + w - 8 * s, fy + 115 * s, s, "Library & compare",
-      { primary = sel.page == "library" or sel.page == "compare" }) then sel.page = "library" end
+  local savedCount = cache.library and cache.library.entries and #cache.library.entries or 0
+  if T.Button("##dpslibrary", x + 8 * s, fy + 88 * s, x + w - 8 * s, fy + 115 * s, s,
+      "Library & compare (" .. savedCount .. ")", { primary = sel.page == "library" or sel.page == "compare",
+        tooltip = "Inspect, rename, compare or remove your saved fights" }) then sel.page = "library" end
   if T.Button("##dpsanalysis", x + 8 * s, fy + 120 * s, mid - 3 * s, fy + 147 * s, s, "Analysis",
       { primary = sel.page == "analysis", tooltip = "This fight's capture, pet credit and spell order" }) then
     sel.page = "analysis"

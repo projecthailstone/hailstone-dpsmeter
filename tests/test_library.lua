@@ -143,10 +143,70 @@ case("saved fights: partial failures never overwrite an indexed pull", function(
   check(damaged.error)
   eq(library.save(damaged, original), nil)
   h.files[lib.path] = nil
-  eq(library.save(reopen(), original), nil)
+  local copy = assert(library.save(reopen(), original))
+  eq(copy.slot, 3, "a missing index must not allow overwriting either old file")
   eq(h.files[prefix .. "_1.lua"].data, data:sub(1, -2))
+  eq(h.files[prefix .. "_2.lua"].data, data)
   check(library.open("A_B", "C", read, h.mq.pickle).path ~= library.open("A", "B_C", read, h.mq.pickle).path)
   eq(review.id("s12"), library.BASE + 12)
+end)
+
+case("saved fights: failed slot cleanup and rollback cannot block later saves", function()
+  local h = host()
+  pull(h, mine)
+  local f = assert(history.decode(h.files[base .. "_fights.lua"][1]))
+  local function reopen()
+    return library.open("Test", "Aria", function(path)
+      if h.files[path] then return function() return h.files[path] end end
+      return nil, "cannot open " .. path
+    end, h.mq.pickle)
+  end
+  local lib = reopen()
+  local first = assert(library.save(lib, f, "First"))
+  local before = h.files[prefix .. "_1.lua"]
+  lib.write = function(path, value)
+    if path ~= lib.path then error("cannot clear slot") end
+    h.mq.pickle(path, value)
+  end
+  local ok, warning = library.remove(lib, first.id)
+  check(ok and warning:find("reclaim"))
+  eq(#lib.entries, 0)
+  local second = assert(library.save(reopen(), f, "Second"))
+  eq(second.slot, 2) eq(second.id, S2)
+  eq(h.files[prefix .. "_1.lua"], before)
+  eq(library.load(reopen(), S2).total, 31)
+
+  local broken = reopen()
+  broken.write = function(path, value)
+    if path == broken.path or value.id == 1 then error("index and rollback failed") end
+    h.mq.pickle(path, value)
+  end
+  eq(library.save(broken, f), nil)
+  local orphan = h.files[prefix .. "_3.lua"]
+  check(orphan and orphan.data)
+  local latest = assert(library.save(reopen(), f, "Later"))
+  eq(latest.slot, 4)
+  eq(h.files[prefix .. "_3.lua"], orphan)
+  eq(library.load(reopen(), latest.id).saved_label, "Later")
+  check(library.remove(reopen(), second.id))
+  eq(library.save(reopen(), f).slot, 2, "a clean removal marker can be reused")
+end)
+
+case("saved fights: skip unreadable slots, never replace unknown data or exceed the slot limit", function()
+  local h = host()
+  pull(h, mine)
+  local f = assert(history.decode(h.files[base .. "_fights.lua"][1]))
+  local writes, probes = 0, 0
+  local lib = library.open("Test", "Aria", function(path)
+    if path == prefix .. ".lua" then return nil end
+    probes = probes + 1
+    if probes == 1 then return nil, "syntax error" end
+    if probes == 2 then return function() error("bad data") end end
+    return function() return { id = 1, other = "keep" } end
+  end, function() writes = writes + 1 end)
+  local row, err = library.save(lib, f)
+  eq(row, nil) check(err:find("No safe slot"))
+  eq(probes, library.MAX) eq(writes, 0)
 end)
 
 case("reports: archive by ID without recall, distinct live previews, never post to other players", function()
@@ -165,7 +225,8 @@ case("reports: archive by ID without recall, distinct live previews, never post 
   check(not p.title:find("Aria"))
   check(h.ui.review("text", opts))
   h.step(50)
-  local text = h.files[base .. "_report.txt"]
+  eq(h.files[base .. "_report.txt"], nil)
+  local text = h.files["dpsmeter/anonymous_report.txt"]
   check(not text:find("Aria") and not text:find("Friend"))
   check(h.ui.review("preview", { id = 707 }))
   h.step(50)

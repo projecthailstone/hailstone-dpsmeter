@@ -228,7 +228,7 @@ case("report: mask actors consistently across role, owner, recipient, effect and
     if row.owner ~= "" then owner = row.owner eq(row.actor, owner) check(row.source ~= owner) end
   end
   check(owner and p.lines[2]:find(owner, 1, true))
-  local writer = { _write_config = function() end }
+  local writer = { _write_config = function(path) eq(path, "dpsmeter/anonymous_report.csv") end }
   local ok, message = report.export(writer, "Aria.csv", f, h, opts)
   check(ok) eq(message:find("Aria", 1, true), nil)
   writer._write_config = function() error("failed to write Aria.csv") end

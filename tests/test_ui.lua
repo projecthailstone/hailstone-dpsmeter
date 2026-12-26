@@ -588,7 +588,7 @@ case("Gamepad HUD leaves focus alone, navigates saved fights, compares and previ
   check(draw()["1   You"] and not shown.focused)
   st.details_open = true
   check(draw(1)["Saved and recent"])
-  check(draw(1)["Saved   Training"])
+  check(draw(1)["S1   Training"])
   draw(2)
   draw(3)
   check(draw(4)["Compare against first"])

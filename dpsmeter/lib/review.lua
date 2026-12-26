@@ -106,8 +106,21 @@ function review.run(R, job, F, hs, mq, find, head)
     elseif data.confirm == true then ok, err = library.remove(lib, id)
     else return false, "Confirm removal in Saved fights." end
     if not ok then return false, err end
-    if kind == "rename" and R.loaded and R.loaded.id == id then R.loaded.saved_label = library.entry(lib, id).label end
-    if kind == "forget" then
+    if kind == "rename" then
+      local label = library.entry(lib, id).label
+      if R.loaded and R.loaded.id == id then R.loaded.saved_label = label end
+      for _, member in ipairs(R.members or {}) do
+        if member.id == id then member.name = label end
+      end
+      local c = R.comparison
+      if c and not c.anonymous then
+        local clean = compare.labels({})
+        for _, side in ipairs({ c.a, c.b }) do
+          if side.id == id then side.name, side.saved_label = clean(label), clean(label) end
+        end
+      end
+      R.preview = nil
+    else
       if R.loaded and R.loaded.id == id then R.loaded = nil end
       R.comparison, R.combined, R.members, R.preview = nil, nil, nil, nil
       review.open(R, "library")
