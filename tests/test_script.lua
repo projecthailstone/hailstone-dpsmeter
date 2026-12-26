@@ -79,6 +79,22 @@ local mine = "You slash A wisp for 31 points of damage."
 local friend = "Friend hit A wisp for 77 points of non-melee damage."
 local raider = "A wisp has taken 40 damage from Raider by Poison."
 local other = "Other hit A wisp for 100 points of non-melee damage."
+
+case("script: named non-melee hits with punctuation and hit inside an NPC name reach the right fight", function()
+  local h = host()
+  h.spawns[8] = { name = "#Tris,_the_Hunter00", id = 8, npc = true }
+  h.spawns[9] = { name = "a_hit_squad_leader00", id = 9, npc = true }
+  h.step(1000, "Friend hit Tris, the Hunter for 500 points of non-melee damage. (Ice Comet)",
+    "Friend hit a hit squad leader for 50 points of non-melee damage. (Ice Comet)",
+    "a hit squad leader hit YOU for 20 points of non-melee damage. (Frost)",
+    "Friend tells you, Friend hit Tris, the Hunter for 9000 points of non-melee damage. (Ice Comet)")
+  local f = h.ui.state().fight
+  eq(f.total, 550) eq(f.taken, 20)
+  local targets = h.ui.targets(f.id, "Friend", "Ice Comet")
+  eq(#targets, 2) eq(targets[1].name, "Tris, the Hunter") eq(targets[1].damage, 500)
+  eq(targets[2].name, "a hit squad leader") eq(targets[2].damage, 50)
+end)
+
 local function diag(h, name)
   for _, r in ipairs(h.ui.diagnostics()) do if r.name == name then return r end end
   error("missing diagnostic " .. name)
@@ -414,3 +430,5 @@ case("script: the window's answers are kept, and the tick counts 0.1 s", functio
   h.now = 1234
   eq(h.ui.tick(), 12, "tick is the 0.1 s count")
 end)
+
+return host

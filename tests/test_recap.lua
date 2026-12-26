@@ -164,8 +164,10 @@ case("recap: immutable login rollups, merged times, restored history, healing an
   local csv = report.csv(g, { name = "Biter", zone = "Test", duration = 12 })
   check(csv:find('"heal",', 1, true)) check(csv:find('"death",', 1, true))
   check(csv:find('"Medic","","",0,0', 1, true), "healers with no damage are included")
+  local _, width = csv:match("^[^\r\n]+"):gsub(",", "")
+  check(width >= 39, "all original columns retained")
   for line in csv:gmatch("[^\r\n]+") do
     local _, commas = line:gsub(",", "")
-    eq(commas, 39, "stable export width")
+    eq(commas, width, "stable export width")
   end
 end)

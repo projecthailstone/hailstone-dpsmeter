@@ -1,4 +1,4 @@
--- One chat line as a combat event, or nil. Pure: no game state, so it is tested with plain Lua.
+-- One chat line as a combat event, or nil. An optional roster lookup disambiguates names in spell reports.
 --
 -- Hailstone forwards full combat sentences to chat hooks before applying display modes.
 -- Templates, by eqstr id (the server's zone/string_ids.h names):
@@ -6,6 +6,7 @@
 --           12158 / 12159 "%1 try / tries to %2 %3, but %4!"                     a miss, block, parry ...
 --   spells  9073  HIT_NON_MELEE       "%1 hit %2 for %3 points of non-melee damage."
 --           434   OTHER_HIT_NONMELEE  "%1 was hit by non-melee for %2 points of damage."   self/pet shield
+--           12481 legacy non-melee damage on the player, without an attacker or spell
 --           12203 / 12204 "%1  You have taken %2 point(s) of damage."   no attacker
 --   DoTs    9072  YOUR_HIT_DOT        "%1 has taken %2 damage from your %3."
 --           13327 OTHER_HIT_DOT       "%1 has taken %2 damage from %3 by %4."
@@ -75,10 +76,74 @@ local function num(s)
   if n and n >= 0 and n <= 9007199254740991 then return n end
 end
 
--- Triune adds an owner to pet sources and a spell name after the stock damage sentence.
-local function spell(s, t, n, ability)
+-- A chat hook has no message colour. Check for a speaker on the source side
+-- of a spell report. NPC titles such as "Tris, the Hunter" can occur on either side.
+local function speech(s)
+  return s:find(" says", 1, true) or s:find(" tells", 1, true) or s:find(" shouts", 1, true)
+    or s:find(" auctions", 1, true) or s:find(" whispers", 1, true)
+end
+
+local function combat_name(s)
+  return s and s ~= "" and not s:find('[":%c]') and not s:find("^[ ,]") and not s:find("[ ,]$") and
+    not s:find(",[^ ]")
+end
+
+local function heal_name(s)
+  return combat_name(s) and not speech(s) and not s:find(" hit ", 1, true)
+end
+
+local function valid_label(label)
+  return #label > 2 and label:sub(2, 2) ~= " " and label:sub(-2, -2) ~= " " and not label:find("%c")
+end
+
+local function spell_pair(s, t, classify)
   local pet, owner = s:match("^(.+) %(Owner: (.+)%)$")
-  return { kind = "spell", src = who(pet or s), owner = owner and who(owner), dst = who(t),
+  if not combat_name(pet or s) or not combat_name(t) or (owner and not combat_name(owner)) then return end
+  if speech(s) then
+    -- An NPC can itself have a speech verb in its title. Require the whole prefix to match its spawn.
+    local npc = classify and classify(s)
+    if not npc or npc.side ~= "enemy" or npc.name ~= s then return end
+  end
+  return who(pet or s), who(t), owner and who(owner)
+end
+
+local function known(entry)
+  return entry and (entry.side ~= "other" or entry.reason == "scope")
+end
+
+-- "hit" can also be part of a name. Without a roster, use the same first
+-- verb convention as melee unless the last target explicitly names the player.
+local function spell_actors(s, t, classify)
+  local at = t:find(" hit ", 1, true)
+  if not at then return spell_pair(s, t, classify) end
+  if not classify then
+    local rest, target = t:match("^(.+) hit (.+)$")
+    if rest and who(target) == parse.ME then return spell_pair(s .. " hit " .. rest, target) end
+    return spell_pair(s, t)
+  end
+  local src, dst, owner
+  -- Bound roster lookups on malformed lines. Never choose between two valid pairs.
+  for _ = 1, 8 do
+    local a, b, o = spell_pair(s, t, classify)
+    if a and known(classify(o or a)) and known(classify(b)) then
+      if src then return end
+      src, dst, owner = a, b, o
+    end
+    if not at then return src, dst, owner end
+    s, t = s .. " hit " .. t:sub(1, at - 1), t:sub(at + 5)
+    at = t:find(" hit ", 1, true)
+  end
+end
+
+-- Triune adds an owner to pet sources and a spell name after the stock damage sentence.
+local function spell(s, t, n, ability, classify)
+  local src, dst, owner = spell_actors(s, t, classify)
+  if not src then return end
+  if ability then
+    if not valid_label(ability) then return end
+    ability = ability:sub(2, -2)
+  end
+  return { kind = "spell", src = src, owner = owner, dst = dst,
     amount = num(n), ability = ability or "Spells" }
 end
 
@@ -94,14 +159,6 @@ end
 -- OP_Damage on the player can include a spell landing message, but never identifies the attacker here.
 local function incoming(n)
   return { kind = "spell", unknown = true, src = "Unknown spell source", dst = parse.ME, amount = num(n) }
-end
-
--- A chat hook has no message colour. Require the complete sentence, including its units and punctuation,
--- and reject speaker prefixes as game::spell_text_hit_report does.
-local function heal_name(s)
-  return s and s ~= "" and not s:find('[,":%c]') and not s:find("^ ") and not s:find(" $") and
-    not s:find(" says") and not s:find(" tells") and not s:find(" shouts") and not s:find(" auctions") and
-    not s:find(" whispers")
 end
 
 local function heal(src, dst, n, ability, hot)
@@ -132,7 +189,7 @@ local function parse_heal(text)
   -- Generic reports may append a parenthesised spell, including its own rank in parentheses.
   if text:sub(-1) == ")" then
     local sentence, label = text:match("^(.*%.) (%b())$")
-    if not sentence or #label <= 2 or label:sub(2, 2) == " " or label:sub(-2, -2) == " " then return end
+    if not sentence or not valid_label(label) then return end
     text, spell_name = sentence, label:sub(2, -2)
   end
   text = text:gsub(" of damage%.$", ".")
@@ -176,8 +233,11 @@ local DOT = {
   end },
 }
 local HITS = {
+  { "^You were hit by non%-melee for ([%d,]+) damage%.$", incoming },
   { "^You have taken ([%d,]+) points? of damage%.$", incoming },
-  { "^.+%sYou have taken ([%d,]+) points? of damage%.$", incoming },
+  { "^(.+)%sYou have taken ([%d,]+) points? of damage%.$", function(prefix, n)
+    if not speech(prefix) and not prefix:find('[":%c]') then return incoming(n) end
+  end },
   { "^(.+) was hit by non%-melee for ([%d,]+) points? of damage%.$", function(t, n)
     return { kind = "ds", src = parse.ME, dst = who(t), amount = num(n), ability = "Damage shield" }
   end },
@@ -185,21 +245,22 @@ local HITS = {
   { "^(.+) for ([%d,]+) points? of damage%. %((.+)%)$", melee },
 }
 local SPELLS = {
-  { "^(.+) hit (.+) for ([%d,]+) points? of non%-melee damage%. %((.+)%)$", spell },
-  { "^(.+) hit (.+) for ([%d,]+) points? of non%-melee damage%.$", spell },
+  { "^(.-) hit (.+) for ([%d,]+) points? of non%-melee damage%. (%b())$", spell },
+  { "^(.-) hit (.+) for ([%d,]+) points? of non%-melee damage%.$", spell },
 }
 -- Triune and NMS add the spell name after a blast's amount: "You deliver a critical blast! (3514) (Lava Bolt)".
 local function blast(src, n, rest)
-  if rest ~= "" and not rest:match("^ %(.+%)$") then return nil end
-  return { kind = "crit", src = src, amount = num(n), what = "blast" }
+  local label = rest:match("^ (%b())$")
+  if rest ~= "" and (not label or not valid_label(label)) then return nil end
+  return { kind = "crit", src = src, amount = num(n), what = "blast", ability = label and label:sub(2, -2) }
 end
 
 -- Triune and NMS also announce a critical DoT tick in words of their own, one pair per resist type
 -- (zone/effects.cpp GetActDoTDamage). The tick itself comes as a named non-melee hit, so it pairs as a blast.
 local AFFLICTIONS = { fiery = true, freezing = true, toxic = true, vile = true, arcane = true }
-local function affliction(src, kind, n)
-  if not AFFLICTIONS[kind] then return nil end
-  return { kind = "crit", src = src, amount = num(n), what = "blast" }
+local function affliction(src, kind, n, label)
+  if not AFFLICTIONS[kind] or not valid_label(label) then return nil end
+  return { kind = "crit", src = src, amount = num(n), what = "blast", ability = label:sub(2, -2) }
 end
 
 local CRITS = {
@@ -211,8 +272,12 @@ local CRITS = {
   end },
   { "^You deliver a critical blast! %(([%d,]+)%)(.*)$", function(n, rest) return blast(parse.ME, n, rest) end },
   { "^(.+) delivers a critical blast! %(([%d,]+)%)(.*)$", function(s, n, rest) return blast(who(s), n, rest) end },
-  { "^Your (%a+) affliction .+! %(([%d,]+)%) %(.+%)$", function(k, n) return affliction(parse.ME, k, n) end },
-  { "^(.-)'s (%a+) affliction .+! %(([%d,]+)%) %(.+%)$", function(s, k, n) return affliction(who(s), k, n) end },
+  { "^Your (%a+) affliction .+! %(([%d,]+)%) (%b())$", function(k, n, label)
+    return affliction(parse.ME, k, n, label)
+  end },
+  { "^(.-)'s (%a+) affliction .+! %(([%d,]+)%) (%b())$", function(s, k, n, label)
+    return affliction(who(s), k, n, label)
+  end },
   { "^(.+) scores a critical hit! %(([%d,]+)%)$", function(s, n)
     return { kind = "crit", src = who(s), amount = num(n), what = "melee" }
   end },
@@ -240,6 +305,7 @@ local MISSES = {
 
 -- Avoid running every pattern on every line in a busy raid.
 local function rules(text)
+  if text:find("^You were hit by non%-melee for ") then return HITS end
   if text:find("of damage.", 1, true) then return HITS end
   if text:find("non-melee damage.", 1, true) then return SPELLS end
   if text:find(" damage from ", 1, true) then return DOT end
@@ -248,7 +314,7 @@ local function rules(text)
   return NOTICES
 end
 
-function parse.line(text)
+function parse.line(text, classify)
   if type(text) ~= "string" or text == "" then return nil end
   if text:find(" healed ", 1, true) and (text:find(" has healed ", 1, true) or
       text:find(" have healed ", 1, true) or text:find(" been healed ", 1, true) or
@@ -260,7 +326,7 @@ function parse.line(text)
   for _, r in ipairs(rules(text)) do
     local a, b, c, d = text:match(r[1])
     if a then
-      local ev = r[2](a, b, c, d)
+      local ev = r[2](a, b, c, d, classify)
       if ev and (ev.amount or ev.kind == "death" or ev.kind == "miss" or ev.kind == "resist" or
           ev.kind == "noface") then return ev end
       break
@@ -268,7 +334,7 @@ function parse.line(text)
   end
   if text:sub(-1) ~= "'" and text:find("damage", 1, true) and
       (text:find("%d points? of damage") or text:find("%d points? of non%-melee damage") or
-       text:find("%d damage from")) then return nil, "unrecognized" end
+       text:find("%d damage from") or text:find("^You were hit by non%-melee for ")) then return nil, "unrecognized" end
   return nil
 end
 

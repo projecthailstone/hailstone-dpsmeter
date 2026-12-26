@@ -2,191 +2,7 @@
 -- To print script-only warmed callback costs as well, run lua tests/run.lua --bench-ui.
 local root = arg[0]:match("^(.*)/tests/run%.lua$") or "."
 
--- oldScript: a script without a tick (its tick answers nil; the window then counts the clock in 0.1 s steps).
--- oldUi: a client without ui.Clock and ui.RedrawIn (the window then reads ui.GetTime, as it did before them).
-local function fixture(oldScript, oldUi)
-  local clock, click, hover, item, x, y, render = 0
-  -- time and clock count the clock reads (ui.GetTime makes the window volatile, ui.Clock does not); wake is the
-  -- earliest RedrawIn asked for this draw; height is the meter's height this draw; tick counts the tick reads.
-  local calls = { time = 0, clock = 0, tick = 0 }
-  local seen, color = {}, { 1, 1, 1, 1 }
-  local function noop() end
-  local function hit(id, x0, y0, x1, y1)
-    assert(x1 > x0 and y1 > y0, "invalid hit area " .. id)
-    seen[id], item = true, id
-    if click == id then click = nil return true end
-  end
-  local function measure(text) return #text * 6, 14 end
-  local theme = {
-    color = setmetatable({}, { __index = function() return color end }), font = {},
-    TextSize = measure, Thousands = tostring, Hit = hit,
-    Text = function(_, _, text) seen[text] = true return measure(text) end,
-    Fit = function(text, width) assert(width > 0, "negative space for " .. text) return text end,
-    Button = function(id, x0, y0, x1, y1, _, label, opts)
-      seen[label] = true
-      return hit(id, x0, y0, x1, y1) and (not opts or opts.enabled ~= false)
-    end,
-  }
-  local hud = {
-    T = theme,
-    Window = function(_, title, opts, body)
-      if opts.shown() then
-        seen[title] = true
-        local w, h = opts.size(1)
-        if title == "DPS Meter" then calls.height = h end
-        body(0, 0, w, h, 1)
-      end
-    end,
-    Dialog = function(_, title, opts, body)
-      if opts.shown then
-        seen[title] = true
-        body(0, 0, opts.resizable[1] - 20, opts.resizable[2] - 48, 1)
-      end
-    end,
-  }
-  local ui = {
-    window = function(_, fn) render = fn end,
-    GetTime = function() calls.time = calls.time + 1 return clock end,
-    Clock = function() calls.clock = calls.clock + 1 return clock end,
-    RedrawIn = function(s) calls.wake = math.min(calls.wake or math.huge, s) end,
-    GetWindowPos = function() return 0, 0 end,
-    GetCursorScreenPos = function() return x, y end, SetCursorScreenPos = function(a, b) x, y = a, b end,
-    IsItemHovered = function() return item == hover end, IsMouseHoveringRect = noop, IsItemActive = noop,
-    SetTooltip = function(text) seen.tip = text end, WindowFlags = {},
-    BeginChild = function(id, w, h) assert(w > 0 and h > 0, "invalid child size " .. id) end, EndChild = noop,
-    DrawRect = noop, DrawRectFilled = noop, DrawRectGradient = noop, DrawCircle = noop, DrawLine = noop,
-    DrawCircleFilled = noop, PushClipRect = noop, PopClipRect = noop, Dummy = noop, SetNextItemWidth = noop,
-    PushTextWrapPos = noop, PopTextWrapPos = noop, TextColored = noop, Checkbox = noop, SliderInt = noop,
-  }
-  if oldUi then ui.Clock, ui.RedrawIn = nil, nil end
-  local row = { name = "Mage", class = 13, damage = 100, value = 100, pct = 100, dps = 1, max = 100,
-    hits = 1, melee_hits = 0, spell_hits = 1, active_dps = 100, participation_dps = 2, crits = 1, spell_crits = 1,
-    crit_damage = 100, crit_able_damage = 100 }
-  local function head(id, login)
-    return { id = id, login = login, name = "Monster", scope = "group", total = 100, dps = 1, duration = 100,
-      when = "12:34", ago = "just now", zone = "Arena", taken = 180, my_damage = 100, my_dps = 1, offset = 60,
-      healing = 240, my_healing = 240, my_received = 0, my_taken = 0, deaths = 2 }
-  end
-  local list = { head(3, true), head(2, true), head(1, false) }
-  local data = {
-    open = false, details_open = false, settings_request = 0, list_rev = 1, epoch = "one", me = "Mage",
-    rows = { row }, fight = list[1], scope = "group", target = "", saved = 3,
-    settings = { who = "group", view = "fight", rows = 6, history = 40, idle = 8, merge_pets = true,
-      metric = "damage", recap_seconds = 15, charm_timer = false },
-    rates = { since = "12:00", seconds = 1, plat = 0, loots = 0, aa = 0 },
-  }
-  local timeline, series = {}, {}
-  for i = 1, 900 do timeline[i] = i end
-  for i = 1, 5 do series[i] = { name = "Actor" .. i, timeline = timeline } end
-  calls.state, calls.fight, calls.diagnostics = 0, 0, 0
-  calls.spells, calls.targets, calls.recaps, calls.charm = 0, 0, 0, 0
-  local function heal(name)
-    return { name = name, value = 240, pct = 100, hps = 2.4, active_hps = 24, hits = 3, avg = 80, max = 110,
-      max_ability = "Test heal", crits = 1, hot_ticks = 2, other_amount = 160, hot_amount = 80, crit_amount = 120 }
-  end
-  data.healing, data.received = { heal("Healer") }, { heal("Tank") }
-  data.taken = { { name = "Tank", class = 1, taken = 180, value = 180, dps = 0, pct = 100 } }
-  data.deaths = {
-    { victim = "Mage", killer = "Goblin", age = 41, fight = 3, seconds = 15, damage = 180, healing = 120, last_heal = 2.5,
-      events = {
-        { ago = 5, kind = "hp", hp = 70 }, { ago = 4.8, kind = "gain", ability = "Barrier" },
-        { ago = 3, kind = "hp", hp = 30 }, { ago = 2.5, kind = "heal", src = "Healer", ability = "Mend", amount = 120 },
-        { ago = 1, kind = "fade", ability = "Guard" },
-        { ago = 0.2, kind = "hit", src = "Goblin", ability = "Slash", amount = 180 },
-      } },
-    { victim = "Tank", age = 10, fight = 3, seconds = 15, damage = 10, healing = 0, truncated = true, events = {} },
-  }
-  data.charmSummary = { count = 1, breaks = 1, average = 20, shortest = 20, longest = 20, uptime = 20, downtime = 5,
-    damage = 100, taken = 25, dps = 5,
-    history = { { name = "Wolf", spell = "Charm", zone = "Arena", damage = 100, taken = 25, dps = 5,
-      downtime = 5, duration = 20, reason = "break" } },
-    groups = { { name = "Wolf", spell = "Charm", count = 1, breaks = 1, average = 20, shortest = 20, longest = 20,
-      damage = 100, taken = 25, dps = 5, downtime = 5 } } }
-  local plugin = {
-    visible = function() return data.open or data.details_open or (data.settings.charm_timer and data.charm ~= nil) end,
-    state = function() calls.state = calls.state + 1 return data end,
-    -- An older script has no tick: the client's call answers nil, as here.
-    tick = function()
-      calls.tick = calls.tick + 1
-      if oldScript then return nil end
-      return math.floor(clock * 10)
-    end,
-    list = function() return { table.unpack(list) } end, -- the real bridge returns a snapshot
-    fight = function(id, metric)
-      calls.id, calls.fight, calls.metric = id, calls.fight + 1, metric
-      local hd = head(id, true)
-      hd.graph_omitted = list[1].graph_omitted
-      if id == 1 then hd.healing = nil end
-      if id == 0 then hd.healing_partial = true end
-      return { head = hd, damage = { row }, taken = data.taken, healing = data.healing, received = data.received,
-        effects = { { name = "Grasp", kind = "Root", target = "Goblin", seconds = 10, observed = 40, pct = 25 } },
-        mobs = { { name = "Goblin", taken = 100, dealt = 180 } }, timeline = hd.graph_omitted and {} or timeline,
-        series = series }
-    end,
-    heal_spells = function(id, name, by)
-      calls.spells, calls.by, calls.name, calls.healId = calls.spells + 1, by, name, id
-      return { heal("Test heal") }
-    end,
-    mob_attacks = function(id, name)
-      calls.attacksId, calls.attacksMob = id, name
-      return { rows = {
-        { name = "Hit", kind = "melee", damage = 150, hits = 3, max = 60, avoided = 5, pct = 150 / 180 * 100,
-          avg = 50, avoid_pct = 62.5 },
-        { name = "Venom", kind = "dot", damage = 30, hits = 2, max = 15, avoided = 0, pct = 30 / 180 * 100, avg = 15 },
-      }, results = { { name = "miss", count = 3 }, { name = "rune", count = 2 } } }
-    end,
-    heal_targets = function(id, name, by)
-      calls.targets, calls.by, calls.name, calls.healId = calls.targets + 1, by, name, id
-      return by == "received" and data.healing or data.received
-    end,
-    recaps = function(id)
-      calls.recaps = calls.recaps + 1
-      return id == 1 and {} or data.deaths
-    end,
-    charm = function()
-      calls.charm = calls.charm + 1
-      data.charmSummary.current = data.charm
-      return data.charmSummary
-    end,
-    support = function(id)
-      calls.supportId = id
-      return { cures = 2, rez_regains = 1, rez_values = 0, rez_xp = 0, dispel_starts = 3, rez_starts = 1,
-        mana_drop = 20, damage_per_mana = id and 5, healing_per_mana = id and 12,
-        attempts = { { name = "Dispel", kind = "dispel", count = 3 } } }
-    end,
-    abilities = function()
-      return { { name = "Spells", kind = "spell", damage = 100, dps = 1, hits = 1, avg = 100, max = 100, pct = 100,
-        crit_damage = 100, crit_pct = 100, resists = 2 }, { name = "Pyre", kind = "dot", damage = 50, dps = 1, hits = 1, avg = 50,
-        max = 50, pct = 50 }, { name = "Kick (any)", kind = "melee", damage = 30, dps = 1, hits = 1, avg = 30, max = 30,
-        pct = 30, crit_damage = 0, crit_pct = 0 } }
-    end,
-    set = function(k, v) data.settings[k] = v end,
-    command = function(action, id, index, victim, fight, age)
-      calls.action, calls.arg = action, id
-      calls.index, calls.victim, calls.fightId, calls.age = index, victim, fight, age
-      if action == "details" then data.details_open = not data.details_open end
-      if action == "settings" then data.details_open = true end
-      return true
-    end,
-    diagnostics = function()
-      calls.diagnostics = calls.diagnostics + 1
-      return { { name = "Outside scope", count = 1, damage = 45 } }
-    end,
-  }
-  local env = setmetatable({
-    ui = ui, dofile = function() return hud end,
-    hs = { Plugin = function() return plugin end, InGame = function() return true end },
-  }, { __index = _G })
-  assert(loadfile(root .. "/dpsmeter/ui/modern/dpsmeter.lua", "t", env))()
-  local function draw(id, over, dt)
-    clock, click, hover, seen = clock + (dt or 0.3), id, over, {}
-    calls.wake = nil
-    render()
-    assert(not click, "control unavailable " .. tostring(click))
-    return seen
-  end
-  return data, calls, draw, render, list, head
-end
+local fixture = dofile(root .. "/tests/ui_fixture.lua")
 
 case("Modern settings are reachable directly, through Details and by command", function()
   local st, calls, draw = fixture()
@@ -242,7 +58,7 @@ case("Modern meter and Details use the selected range, actor and fight", functio
   check(page.tip and page.tip:find("1 spell crit") and not page.tip:find("100.0%%"), "no false melee accuracy")
   check(page["CRIT DAMAGE"] and page["CRIT RATE"] and page["AVG CRIT"], "crit tiles for the chosen player")
   check(page["100.0% of damage"] and page["1 of 1 hits"] and page["Critical 100"], "crit share, rate and split")
-  check(page["CRIT %"] and page["100%"] and page["-"], "crit column, and a dash for a DoT")
+  check(page["CRIT DMG %"] and page["100%"] and page["-"], "crit damage share, and a dash for a DoT")
   render()
   eq(calls.fight, 1, "unchanged fight stays cached")
   eq(calls.state, 1, "no repeated full state read on a warm draw")
@@ -326,7 +142,7 @@ case("Modern meter switches datasets, links healing details and keeps received h
   check(page.DTPS and page.tip:find("1.8 DTPS"), "incoming rate uses damage taken")
   eq(calls.metric, "taken")
   check(page.ATTACKER and page["DTPS FROM 1:00"], "incoming graph and attackers")
-  check(not page["##dpstankviewdefense"] and not page["ALL ATTACKERS"], "Taken has one view")
+  check(contains(page, "Per-player breakdown unavailable") and page["All victims"], "legacy all-victims fallback")
   page = draw(nil, "##dpsattacksr1")
   eq(calls.attacksMob, "Goblin", "the first attacker is chosen")
   check(page.ATTACKER and page["AVOID %"] and page.Hit and page.Venom, "attacks by type")
@@ -371,7 +187,7 @@ end)
 case("Modern support, effects and resist details distinguish counts from estimates", function()
   local st, calls, draw = fixture()
   st.details_open = true
-  check(draw(nil, "##dpsabr1").tip:find("Observed resists  2"))
+  check(draw(nil, "##dpsabr1").tip:find("Personal resist notices  2"))
   local page = draw("##dpstabeffects")
   check(page.Grasp and page.Root and page.Goblin and page["25%"], "effect uptime")
   page = draw("##dpstabsupport")
@@ -532,23 +348,316 @@ case("A client without ui.Clock or ui.RedrawIn reads ui.GetTime for the live glo
   eq(calls.wake, nil, "no RedrawIn on this client")
 end)
 
+case("Compact presets, pinned ranks, masked tooltips and synced secondary rows", function()
+  local st, calls, draw = fixture()
+  st.open, st.details_open, st.settings_request = true, true, 1
+  st.version = "Sample build"
+  st.rows[1].rank = 17
+  local page = draw("##dpspresettank")
+  check(page["Sample build"] and page["Raid preview"] and page["Role preset"])
+  eq(st.settings.metric, "taken")
+  eq(st.settings.secondary, "received")
+  eq(st.settings.pin_me, true)
+  eq(st.settings.show_rates, false)
+  st.rows, st.secondary_rows = st.taken, st.received
+  draw("##dpsnamesmasked")
+  draw("##dpsfontnormal")
+  eq(st.settings.meter_font, "normal")
+  page = draw("##dpssecond1", "##dpssecond1")
+  check(page["Combat Meter 2"] and page["Player 1"] and not page.tip:find("Tank"), "mask compact tip")
+  eq(calls.metric, "received")
+  draw("##dpsopts")
+  draw("##dpspresetcompact")
+  st.rows, st.secondary_rows = { { name = "Mage", rank = 17, class = 13, value = 5, pct = 2, dps = 1, damage = 5, max = 5 } }, nil
+  page = draw(nil, "##dpsrow1")
+  check(page["17"] and page.You and not page["Combat Meter 2"], "true self position remains visible")
+  check(not page.tip:find("Mage"), "compact tooltip also masked")
+end)
+
+case("Graph follows selected player, exposes its sampling interval, ranges and death links", function()
+  local st, calls, draw, _, _, _, plugin = fixture()
+  local fight, reads = plugin.fight, 0
+  plugin.fight = function(id, metric)
+    local fd = fight(id, metric)
+    fd.markers = { { age = 78, victim = "Mage", fight = 3 } }
+    return fd
+  end
+  plugin.series = function(id, metric, name)
+    reads = reads + 1
+    return { name = name, timeline = { 2, 4, 5 } }
+  end
+  st.deaths[1].age = 78
+  st.details_open = true
+  local page = draw()
+  check(page["10 s average"] and page["##dpsmarker1"] and page.Mage)
+  draw()
+  eq(reads, 1, "extra series fetched once")
+  draw("##dpsraw")
+  check(draw()["Raw 1 s"])
+  calls.mouse = 0
+  draw("##dpsrange")
+  check(contains(draw(), "Click the last second"))
+  draw("##dpsrange")
+  check(contains(draw(), "Total 1") and contains(draw(), "Mage 2"), "raw, inclusive one-second range")
+  draw("##dpsunrange")
+  draw("##dpsmarker1")
+  check(draw()["OBSERVED HP"], "death marker opens matching recap")
+  draw("##dpslinkeffects")
+  page = draw()
+  check(contains(page, "Observed fades") and contains(page, "Guard") and contains(page, "No effect samples"))
+  draw("##dpslinkreceived")
+  check(contains(draw(), "No observed healing for Mage"), "empty victim does not switch to another player")
+end)
+
+case("Taken preserves actual victim, failed swings and split attacks across links", function()
+  local st, calls, draw, _, _, _, plugin = fixture()
+  local fight, attacks = plugin.fight, plugin.mob_attacks
+  plugin.fight = function(id, metric)
+    local fd = fight(id, metric)
+    fd.head.has_evidence = true
+    return fd
+  end
+  plugin.tanks = function() return { { name = "Tank", taken = 20, max = 12, spike = 20, misses = 3 } } end
+  plugin.attackers = function(id, victim)
+    eq(victim, "Tank")
+    return { { name = "An add", dealt = 20 } }
+  end
+  plugin.mob_attacks = function(id, name, victim)
+    calls.attackVictim = victim
+    local result = attacks(id, name)
+    if victim then
+      result.rows[1].specials = { { name = "Ordinary", damage = 8, hits = 1, max = 8 },
+        { name = "Rampage", damage = 12, hits = 1, max = 12 } }
+    end
+    return result
+  end
+  st.open, st.settings.metric, st.rows = true, "taken", st.taken
+  draw("##dpsrow1")
+  local page = draw()
+  check(contains(page, "3 s peak 20") and contains(page, "3 failed swings"))
+  eq(calls.attackVictim, "Tank")
+  eq(calls.attacksMob, "An add")
+  draw("##dpsattacksr1")
+  page = draw()
+  check(page.Ordinary and page.Rampage and not page.Venom)
+  draw("##dpsbackattacks")
+  draw("##dpsallvictims")
+  draw()
+  eq(calls.attackVictim, nil)
+  eq(calls.attacksMob, "Goblin")
+  draw("##dpsvictim")
+  draw("##dpsvictimsr1")
+  draw("##dpslinkdeaths")
+  check(contains(draw(), "Killer unknown"), "selected Tank's death despite another death on top")
+end)
+
+case("Target and ability views preserve the denominator and never change capture", function()
+  local st, calls, draw, _, _, _, plugin = fixture()
+  local fight = plugin.fight
+  plugin.fight = function(id, metric, target, pets)
+    local fd = fight(id, metric)
+    fd.head.has_evidence = true
+    if target or pets then fd.head.all_total = 100 end
+    calls.filter, calls.pets = target, pets
+    return fd
+  end
+  plugin.targets = function(id, actor, ability, pets)
+    calls.ability = ability
+    return { { name = "Goblin", damage = 30, hits = 3, pct = 30, target_pct = 60 } }
+  end
+  st.details_open = true
+  draw("##dpsabr1")
+  local page = draw(nil, "##dpstargetsr1")
+  eq(calls.ability, "Spells")
+  check(page["ACTOR %"] and page["MOB %"] and page.tip:find("30%% of all damage by Mage")
+    and page.tip:find("60%% of all damage to Goblin"))
+  draw("##dpstargetsr1")
+  check(contains(draw(), "Timeline unavailable for this view"))
+  eq(calls.filter, "Goblin")
+  draw("##dpspetbyseparate")
+  draw()
+  eq(calls.pets, "separate")
+  draw("##dpsresetview")
+  draw()
+  eq(calls.filter, nil)
+  eq(calls.pets, nil)
+  draw("##dpstabmobs")
+  draw("##dpsmobsr1")
+  draw()
+  eq(calls.filter, "Goblin")
+  eq(st.target, "")
+  eq(calls.action, nil)
+end)
+
+case("Healing partner narrows spell rows and late heals are labelled", function()
+  local st, calls, draw, _, _, _, plugin = fixture()
+  local fight = plugin.fight
+  plugin.fight = function(id, metric)
+    local fd = fight(id, metric)
+    fd.head.late_healing, fd.head.resists_available = 45, false
+    return fd
+  end
+  st.details_open = true
+  check(draw(nil, "##dpsabr1").tip:find("Personal resist notices  Unavailable"))
+  check(contains(draw("##dpstabhealing"), "45 healed after last damage"))
+  draw("##dpshealbytargets")
+  draw("##dpshealtargetsr1")
+  check(draw()["Healer to Tank"])
+  eq(calls.partner, "Tank")
+  draw("##dpsallheals")
+  eq(calls.partner, nil)
+end)
+
+case("Modern synthetic combat reaches real victim, spell and target views through the script bridge", function()
+  local h = require("test_script")()
+  local _, _, paint, _, _, _, plugin = fixture()
+  for key, fn in pairs(h.ui) do plugin[key] = fn end
+  local function draw(id, hover)
+    h.step(300)
+    return paint(id, hover)
+  end
+  h.step(50, "A wisp hits Friend for 50 points of damage.", "A rat hits Friend for 15 points of damage.",
+    "A wisp hits YOU for 20 points of damage. (Rampage)", "You slash A wisp for 31 points of damage.")
+  h.step(1200, "You slash a rat for 11 points of damage.")
+  h.step(200, "You have healed Friend for 80 points of damage. (Restore)")
+  h.cmd("taken")
+  draw("##dpsrow2")
+  local page = draw()
+  check(contains(page, "Aria") and contains(page, "3 s peak 20"))
+  check(contains(page, "A wisp") and not page["a rat"], "the second tank never took rat damage")
+  draw("##dpsattacksr1")
+  check(draw().Rampage)
+  draw("##dpstabhealing")
+  check(contains(draw(), "80 healed after last damage"))
+  draw("##dpshealbytargets")
+  draw("##dpshealtargetsr1")
+  check(draw().Restore)
+  draw("##dpstabdone")
+  draw("##dpsabr1")
+  page = draw()
+  check(page["A wisp"] and page["a rat"] and page["ACTOR %"])
+  draw("##dpstargetsr2")
+  page = draw(nil, "##dpsdoner1")
+  check(page.tip and page.tip:find("11 damage") and page.tip:find("Unavailable"))
+  eq(h.ui.state().fight.total, 42, "capture stays unchanged")
+end)
+
+case("Gamepad HUD leaves focus alone, navigates saved fights, compares and previews locally", function()
+  local st, _, _, _, _, _, plugin = fixture()
+  local render, click, back, shown, reviewed, arguments, t
+  local function noop() end
+  local T = {
+    W = 1920, H = 1080, C = {}, px = function(v) return v end,
+    frame = noop, resetFonts = noop, font = noop, unfont = noop, panel = noop, draw = noop, classColor = noop,
+    textIn = function(_, _, _, _, text) shown[text] = true end,
+    bar = function(_, _, _, _, _, _, label) shown[label] = true end,
+    fit = function(v, width) assert(width > 0) return v end,
+  }
+  local W = {
+    T = T, NoNav = 1,
+    begin = function(name) shown.focused = name return true end,
+    finish = function() return back end, pressed = noop, area = function() return 0, 0, 1100, 680, 1100, 680 end,
+    list = function(_, _, n, _, _, _, draw, selectRow)
+      for i = 1, n do draw(i, 0, 0, 1080, 48) end
+      if click then assert(click <= n, "unexpected list length") selectRow(click) end
+    end,
+  }
+  local ui = {
+    window = function(_, draw) render = draw end,
+    WindowFlags = setmetatable({}, { __index = function() return 1 end }), Cond = {},
+    SetNextWindowPos = noop, SetNextWindowSize = noop, CalcTextSize = function(text) return #text * 8 end,
+    Begin = function() return true end, End = noop,
+  }
+  local env = setmetatable({ ui = ui, dofile = function() return W end,
+    hs = { InGame = function() return true end, Plugin = function() return plugin end } }, { __index = _G })
+  plugin.tick = function() return t end
+  plugin.library = function() return { entries = { { id = 1000000001, label = "Training", duration = 20 } } } end
+  plugin.review = function(kind, data) reviewed, arguments = kind, data return true end
+  plugin.comparison = function()
+    local side = { name = "Training", duration = 40, dps = 100 }
+    return { a = side, b = side, rows = { { label = "Druid", status = "both", delta = { dps = 20 } } } }
+  end
+  plugin.preview = function() return { title = "Local result", lines = { "Player 1" } } end
+  st.open, st.review_rev, st.review_serial = true, 0, 0
+  assert(loadfile(root .. "/dpsmeter/ui/gamepad/dpsmeter.lua", "t", env))()
+  local function draw(i, close)
+    t, click, back, shown = (t or 0) + 1, i, close, {}
+    render()
+    return shown
+  end
+  check(draw()["1   You"] and not shown.focused)
+  st.details_open = true
+  check(draw(1)["Saved and recent"])
+  check(draw(1)["S1   Training"])
+  draw(2)
+  draw(3)
+  check(draw(4)["Compare against first"])
+  eq(reviewed, "compare")
+  eq(arguments.ids[1], 1000000001)
+  eq(arguments.ids[2], 3)
+  st.review_serial, st.review_page = 1, "compare"
+  check(draw(nil, true).Druid)
+  draw(2)
+  draw(1)
+  eq(reviewed, "recall")
+  st.review_serial, st.review_page, st.review_id = 2, "fight", 1000000001
+  check(draw(3)["Report preview"])
+  eq(reviewed, "preview")
+  eq(arguments.id, 1000000001)
+  st.review_rev = 1
+  check(draw(5)["Local result"])
+  eq(reviewed, "report")
+  eq(arguments.id, 1000000001)
+  st.fight.id = 3
+  st.metric_serial, st.metric_request = 1, "effects"
+  check(draw()["Goblin   ·   Grasp"])
+  st.metric_serial, st.metric_request = 2, "mobs"
+  check(draw().Goblin)
+  st.metric_serial, st.metric_request = 3, "charm"
+  check(draw()["Wolf   ·   Charm"])
+  st.metric_serial, st.metric_request = 4, "support"
+  check(draw().Dispel)
+end)
+
 if arg[1] == "--bench-ui" then
-  local st, _, draw, render = fixture()
-  local function bench(name)
+  local st, _, draw, render, list, _, plugin = fixture()
+  local function bench(name, update)
     draw()
     for _ = 1, 30 do render() end
     collectgarbage("collect")
     collectgarbage("stop")
     local kb, start = collectgarbage("count"), os.clock()
-    for _ = 1, 500 do render() end
+    for _ = 1, 500 do
+      if update then update() else render() end
+    end
     local us = (os.clock() - start) * 2000
     local alloc = (collectgarbage("count") - kb) / 500
     collectgarbage("restart")
-    print(string.format("Modern %s (mocked host, static snapshot): %.2f KiB/draw, %.1f us/draw", name, alloc, us))
+    local mode = update and "changing snapshot" or "static snapshot"
+    print(string.format("Modern %s (mocked host, %s): %.2f KiB/draw, %.1f us/draw", name, mode, alloc, us))
   end
   bench("hidden")
   st.open = true
   bench("compact")
   st.open, st.details_open = false, true
   bench("details, 900 s and 5 series")
+  local actors = {}
+  for i = 1, 72 do
+    local r = {}
+    for k, v in pairs(st.rows[1]) do r[k] = v end
+    r.name, r.class, r.rank = "Actor" .. i, i % 16 + 1, i
+    actors[i] = r
+  end
+  local fight = plugin.fight
+  plugin.fight = function(id, by)
+    local fd = fight(id, by)
+    fd.damage, fd.head.live, fd.head.has_evidence = actors, true, true
+    return fd
+  end
+  st.open, st.fighting, list[1].live, st.epoch = true, true, true, "raid"
+  st.rows, st.secondary_rows, st.settings.secondary = { table.unpack(actors, 1, 6) }, st.taken, "taken"
+  bench("72 actors, two meters and details", function()
+    st.list_rev = st.list_rev + 1
+    draw(nil, nil, 0.3)
+  end)
 end

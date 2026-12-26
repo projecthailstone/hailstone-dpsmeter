@@ -30,15 +30,16 @@ local function index(map, key, entry)
     map[key] = AMBIGUOUS
   elseif old.id ~= entry.id then
     old.id = nil
+    old.shared = true
   end
 end
 
-local function pet(name, owner)
+local function pet(name, owner, attribution)
   if owner == AMBIGUOUS then return AMBIGUOUS end
   if not owner then return { side = "other", name = name, reason = "unresolved_pet" } end
   if owner.side == "enemy" then return { side = "enemy", name = name } end
   if owner.side == "other" then return { side = "other", name = name, reason = "scope" } end
-  return { side = "friend", name = name, owner = owner.name }
+  return { side = "friend", name = name, owner = owner.name, attribution = attribution or "Pet name" }
 end
 
 -- Some servers name a swarm instead of sending an owner id. Do not turn every possessive NPC into a pet.
@@ -117,12 +118,13 @@ local function scan(self, now)
       if s.owner and s.owner > 0 then
         local by_id = ids[s.owner]
         if owner and by_id and owner.name ~= by_id.name then owner = AMBIGUOUS end
-        e = pet(e.name, owner or by_id)
+        e = pet(e.name, owner or by_id, by_id and "Spawn owner" or "Roster pet")
       elseif owner then
-        e = pet(e.name, owner)
+        e = pet(e.name, owner, "Roster pet")
       else
         e = named_pet(e.name, players) or e
       end
+      if e ~= AMBIGUOUS then e.id = s.id end
       index(names, key, e)
     end
   end

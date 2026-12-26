@@ -19,6 +19,7 @@ case("history: compact round trip keeps counters, strings, timeline gaps and no 
   f.offset = 3
   f.actors.Aria.timeline = { 0, 0, 41, 41, 0 }
   f.actors.Aria.extra_counter = 1234567890123
+  f.evidence.counts.timeline = 2 -- a spell whose name collides with a graph key
   local disk
   local n, err = history.save(F, function(t) disk = t end)
   eq(n, 1)
@@ -35,6 +36,7 @@ case("history: compact round trip keeps counters, strings, timeline gaps and no 
   eq(table.concat(copy.timeline, ","), "41,0,0,0,41")
   eq(table.concat(copy.actors.Aria.timeline, ","), "0,0,41,41,0")
   eq(copy.actors.Aria.extra_counter, 1234567890123)
+  eq(copy.evidence.counts.timeline, 2)
   eq(copy.actors.Aria.abilities["Charm: []{};'\" ~"].damage, 82)
   eq(copy.mobs["a wisp"].killed, false)
   eq(G.next_id, f.id + 1)
@@ -181,4 +183,41 @@ case("history: an I/O failure does not trigger destructive retries", function()
   eq(attempts, 1)
   check(err and err:find("cannot write"))
   eq(#F.history, 4)
+end)
+
+case("history: large saves publish the newest page last and reject stale continuation pages", function()
+  local F = fights.new()
+  local payload = ("x"):rep(4200000)
+  for i = 1, 2 do fight(F, i).test_payload = payload end
+  local disk, main, failed = { [0] = {}, [1] = {} }
+  local function open()
+    return { read = function(bank, p) return disk[bank][p] end,
+      write = function(bank, p, t) disk[bank][p] = t end }
+  end
+  local function write(t)
+    if failed then error("cannot write") end
+    main = t
+  end
+  local store = open()
+  eq(history.save(F, write, store), 2)
+  eq(#main, 1) eq(main.parts, 1)
+  local old = main.generation
+  failed = true
+  eq(history.save(F, write, store), 0)
+  eq(main.generation, old)
+  failed = false
+  local other, restored = open(), fights.new()
+  eq(history.restore(restored, main, other), nil)
+  eq(#restored.history, 2) eq(restored.history[2].test_payload, payload)
+  eq(fights.session(restored).total, 6)
+  eq(history.save(restored, write, other), 2)
+  eq(next(disk[old % 2][1]), nil)
+  local part = disk[main.generation % 2][1]
+  part.generation = old
+  local next_store, partial = open(), fights.new()
+  check(history.restore(partial, main, next_store))
+  eq(#partial.history, 1) eq(partial.history[1].total, 4)
+  fights.clear(partial)
+  eq(history.save(partial, write, next_store), 0)
+  eq(main.parts, nil) eq(next(disk[1 - old % 2][1]), nil)
 end)

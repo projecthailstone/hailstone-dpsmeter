@@ -11,6 +11,8 @@ end
 function healing.record(f, caster, recipient, ev, now, paired)
   local amount, ability = ev.amount, ev.ability or "Unknown heal"
   f.healing = f.healing + amount
+  -- This amount remains part of combat HPS. The next hit moves the endpoint and clears the flag.
+  if now > f.last then f.grace_healing = (f.grace_healing or 0) + amount end
   count(caster, "healing", amount, now)
   count(recipient, "received", amount, now)
   caster.heals = caster.heals or {}
@@ -78,7 +80,7 @@ function healing.rollup(b, a, live, merging, copy)
 end
 
 -- A ranked row names an actor. A drill-down instead names a spell or the opposite end of the heal.
-function healing.rows(f, by, duration, name, detail)
+function healing.rows(f, by, duration, name, detail, partner)
   local received = by == "received"
   local list, rows = {}, {}
   if name and not f.actors[name] then return list end
@@ -87,12 +89,13 @@ function healing.rows(f, by, duration, name, detail)
   for src, a in pairs(f.actors) do
     if a.heals and (not name or received or src == name) then
       for dst, spells in pairs(a.heals) do
-        if not name or not received or dst == name then
+        local other = received and src or dst
+        if (not name or not received or dst == name) and (not partner or partner == other) then
           local actor = received and dst or src
           for label, x in pairs(spells) do
             local key = actor
             if detail == "spells" then key = label
-            elseif detail == "targets" then key = received and src or dst end
+            elseif detail == "targets" then key = other end
             local r = rows[key]
             if not r then
               r = { name = key, amount = 0, hits = 0, max = 0 }
@@ -103,6 +106,10 @@ function healing.rows(f, by, duration, name, detail)
         end
       end
     end
+  end
+  if partner then
+    total = 0
+    for _, r in ipairs(list) do total = total + r.amount end
   end
   for _, r in ipairs(list) do
     -- A generic report may describe a direct heal or a periodic tick.
